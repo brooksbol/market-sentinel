@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 from market_sentinel.stochastic import DailyOHLC, _validated, _range_warnings, stochastic_14_3_3
 from market_sentinel.tradier import TradierError, _get_json, fetch_history
-from market_sentinel.universe import SYMBOLS
+from market_sentinel.universe import ARISTOPAPER_SYMBOLS, SYMBOLS
 
 ET = ZoneInfo('America/New_York')
 MAX_AGE_SECONDS = 180
@@ -55,8 +55,9 @@ def minute_candle(payload, opening, closing, received):
 
 def validate(report, slot):
     """Reject a wrong-session/corrupt retained preview before reuse or sending."""
+    symbols = ARISTOPAPER_SYMBOLS if slot.get("hourly") else SYMBOLS
     if (report.get('provisional') is not True or report.get('summary',{}).get('provisional_session') != slot['session'] or
-            {r.get('symbol') for r in report.get('results',[])} != set(SYMBOLS) or len(report['results']) != len(SYMBOLS)):
+            {r.get('symbol') for r in report.get('results',[])} != set(symbols) or len(report['results']) != len(symbols)):
         raise TradierError('Preview evidence identity/coverage mismatch.')
     for r in report['results']:
         if r.get('status') in ('calculated','calculated_with_warnings'):
@@ -74,7 +75,9 @@ def acquire(token, slot, sessions, clock):
     day = date.fromisoformat(slot['session'])
     hours = sessions[str(day)]
     opening = datetime.fromisoformat(str(day)+'T'+hours['start']).replace(tzinfo=ET)
-    closing = datetime.fromisoformat(slot['expires'])
+    closing = datetime.fromisoformat(slot.get('close', slot['expires']))
+    deadline = datetime.fromisoformat(slot['expires'])
+    symbols = ARISTOPAPER_SYMBOLS if slot.get('hourly') else SYMBOLS
     expected = tuple(date.fromisoformat(d) for d,h in sorted(sessions.items()) if h and d <= str(day))[-19:]
     context = None
     if len(expected)!=19 or expected[-1]!=day:
@@ -82,11 +85,11 @@ def acquire(token, slot, sessions, clock):
     elif any(str(expected[0]+timedelta(days=n)) not in sessions for n in range((day-expected[0]).days+1)):
         context = TradierError('Incomplete preview history calendar.')
     results, stopped = [], None
-    for symbol in SYMBOLS:
+    for symbol in symbols:
         if stopped:
             results.append(failed_symbol(symbol, stopped, attempted=False)); continue
         try:
-            if clock() >= closing: raise TradierError('Preview expired during acquisition.')
+            if clock() >= deadline: raise TradierError('Preview expired during acquisition.')
             if context: raise context
             if isinstance(token, Exception): raise token
             history = fetch_history(token, symbol=symbol, environment='production', start=expected[0],
@@ -94,7 +97,7 @@ def acquire(token, slot, sessions, clock):
             if tuple(b.session for b in history.bars) != expected[:-1]:
                 raise TradierError('Missing, stale or unexpected completed preview history.')
             at = clock()
-            if at >= closing: raise TradierError('Preview expired during acquisition.')
+            if at >= deadline: raise TradierError('Preview expired during acquisition.')
             payload = _get_json(token,'production','timesales',dict(symbol=symbol, interval='1min',
                 start=opening.strftime('%Y-%m-%d %H:%M'),end=at.astimezone(ET).strftime('%Y-%m-%d %H:%M'),session_filter='open'))
             candle, observed, minute_warnings = minute_candle(payload,opening,closing,clock())

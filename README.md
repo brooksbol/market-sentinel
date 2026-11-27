@@ -1046,3 +1046,25 @@ Verified November 1, 2026 (Mountain Time):
   required or performed by this repository bootstrap.
 - [Python support status](https://devguide.python.org/versions/): use a maintained
   runtime. Provider terms and prices may change.
+
+## Hourly Aristopaper trial
+
+Enable this on the Market Sentinel Mac by creating an empty
+`aristopaper-hourly` file in the automatic-report runtime directory
+(`~/Library/Application Support/Market Sentinel/automatic-reports` by default).
+Remove the file to return to the original 19-symbol pre-close preview. The
+opening and closing reports keep their existing schedules and universe.
+
+The trial scans the 70 symbols from Aristopaper's November 27 export 30 minutes
+after the open and hourly until the final scan 30 minutes before the scheduled
+close. The final scan uses the existing pre-close Pushover slot. Interim scans
+send one grouped message only when provisional Stochastic %K falls below 20
+from a verified reading of at least 20. Comparisons use the last valid scan
+from that session, or the prior completed session before the first valid scan.
+The retained snapshot includes all rows and crossings even when the push is
+abbreviated to fit. A missing observation does not reset the comparison.
+
+The watchlist is a pinned snapshot. BF.B remains unavailable under the current
+Tradier symbol validator. Fixture tests cover the trial; measure actual
+coverage and sweep duration on the Mac before relying on the hourly cadence.
+The 70-symbol sweep can require up to 140 market-data requests per slot.

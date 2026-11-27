@@ -92,7 +92,7 @@ def due_reports(now, activated, sessions):
     return due
 
 
-def due_previews(now, activated, sessions):
+def due_previews(now, activated, sessions, *, hourly=False):
     """Only today's active close-minus-30m slot; no historical preview catch-up."""
     local = now.astimezone(ET)
     day = local.date()
@@ -101,6 +101,17 @@ def due_previews(now, activated, sessions):
     closing = datetime.combine(day,time.fromisoformat(hours['end']),ET)
     due = closing-timedelta(minutes=30)
     opening = datetime.combine(day,time.fromisoformat(hours['start']),ET)
+    if hourly:
+        from market_sentinel.hourly import due_scan
+        window = due_scan(local, opening, closing)
+        if window is None:
+            return []
+        scan_due, expires = window
+        final = scan_due == due
+        identity = f"{day}:preclose" if final else f"{day}:preclose-{scan_due:%H%M}"
+        return [dict(id=identity, observation=str(day), kind="preclose", session=str(day),
+                     due=scan_due.isoformat(), expires=expires.isoformat(),
+                     close=closing.isoformat(), hourly=True, final=final)]
     if not max(due,opening) <= local < closing: return []
     return [dict(id=f'{day}:preclose',observation=str(day),kind='preclose',session=str(day),
                  due=due.isoformat(),expires=closing.isoformat())]
@@ -118,7 +129,7 @@ def expire_previews(state, now):
     for item in state['deliveries'].values():
         if (item.get('kind')=='preclose' and item.get('status')=='waiting' and
                 now >= datetime.fromisoformat(item['expires'])):
-            item.update(status='expired',expired=now.isoformat(),reason='Scheduled close reached; preview suppressed.')
+            item.update(status='expired',expired=now.isoformat(),reason='Preview window ended; preview suppressed.')
 
 
 def screening_result(cutoff, results):
@@ -128,10 +139,10 @@ def screening_result(cutoff, results):
                 calculation_policy=dict(completed_exchange_sessions=HISTORY_SESSIONS,
                                         basis="Recent contiguous sessions; TA-Lib STOCH(14,3,3) SMA"),
                 summary=dict(provider="Tradier", environment="production", completed_session=str(cutoff),
-                             configured_symbols=len(SYMBOLS), acquired_symbols=len(valid),
+                             configured_symbols=len(results), acquired_symbols=len(valid),
                              evaluated_symbols=len(valid), usable_latest_symbols=len(valid),
                              new_downward_crossings=sum(row["latest"]["crossed_below_20"] for row in valid),
-                             warning_count=warnings, status="incomplete" if len(valid) != len(SYMBOLS)
+                             warning_count=warnings, status="incomplete" if len(valid) != len(results)
                              else "complete_with_warnings" if warnings else "complete"), results=results)
 
 
@@ -245,7 +256,7 @@ def read_state(root):
             str(date.fromisoformat(state["activated"])) != state["activated"]):
         raise ScheduleError("Invalid delivery ledger; operator inspection required.")
     for item in state["deliveries"].values():
-        if item.get("status") not in ("accepted", "attempting", "unknown", "waiting", "expired"):
+        if item.get("status") not in ("accepted", "attempting", "unknown", "waiting", "expired", "scanned"):
             raise ScheduleError("Invalid delivery status; operator inspection required.")
     for identity, item in state["deliveries"].items():
         if item.get('status')=='expired' and item.get('kind')!='preclose':
@@ -419,7 +430,7 @@ def run_once(root, now=None, *, clock=None):
                     state["calendars"][key] = dict(checked=str(today), days=days)
                 month = (month.replace(day=28) + timedelta(days=4)).replace(day=1)
             sessions = {day: hours for entry in state["calendars"].values() for day, hours in entry["days"].items()}
-            due = due_reports(now, activated, sessions) + due_previews(now,activated,sessions)
+            due = due_reports(now, activated, sessions) + due_previews(now, activated, sessions, hourly=(root / "aristopaper-hourly").is_file())
         except Exception as error:
             state.update(retry_after=now.timestamp() + RETRY_SECONDS, retry_scope="calendar")
             state["last_failure"] = dict(at=now.isoformat(), status=safe_failure(error) + " No report sent.")
@@ -449,7 +460,7 @@ def run_once(root, now=None, *, clock=None):
             if delivered.get("status") == "accepted":
                 if recovery.get("status") == "waiting":
                     pending.append(dict(slot, recovery_update=True))
-            elif delivered.get("status") not in ("unknown", "expired"):
+            elif delivered.get("status") not in ("unknown", "expired", "scanned"):
                 pending.append(slot)
         # Preserve a legacy pre-send failure/backoff without replaying any send.
         if pending and state.get("retry_scope") != "calendar" and state.get("retry_after", 0):
@@ -476,6 +487,8 @@ def run_once(root, now=None, *, clock=None):
         record["last_attempt"] = now.isoformat()
         identity = record.get("id", slot["id"])
         preview = slot['kind']=='preclose'
+        hourly = slot.get("hourly", False)
+        readings = None
         try:
             if preview: guard_preview(slot,clock)
             previous = None if preview else read_progress(root, slot)
@@ -497,8 +510,16 @@ def run_once(root, now=None, *, clock=None):
                     screening = acquire_screening(token, date.fromisoformat(slot["session"]), sessions, previous=previous)
             if preview: guard_preview(slot,clock)
             screening["slot_id"] = slot["id"]
-            body = notification_body(screening, slot, recovery=recovering)
+            if hourly:
+                from market_sentinel.hourly import compare, message
+                baseline = state.get("hourly_baseline", {})
+                prior = baseline.get("readings", {}) if baseline.get("session") == slot["session"] else {}
+                readings, screening["hourly_crossings"] = compare(screening, prior)
+                body = message(screening, slot["final"])
+            else:
+                body = notification_body(screening, slot, recovery=recovering)
             missing = unresolved(screening)
+            total = len(screening["results"])
             record["unresolved_symbols"] = missing
             save_json(progress_path(root, slot), screening)
             if missing:
@@ -506,17 +527,22 @@ def run_once(root, now=None, *, clock=None):
                                    for row in screening["results"] if row["symbol"] in missing)
                 record["last_failure"] = dict(at=now.isoformat(), status=reason)
                 state["last_failure"] = record["last_failure"]
-                log(root, now, f"{len(SYMBOLS)-len(missing)}/19 available; " + reason, identity)
+                log(root, now, f"{total-len(missing)}/{total} available; " + reason, identity)
             if recovering and missing:
                 record.update(retry_after=now.timestamp() + RETRY_SECONDS,
                               failure_count=record.get("failure_count", 0) + 1)
                 save_json(root / "state.json", state)
                 return 0  # Retained progress, not another partial push or failure alert.
             record["evidence_file"] = retain_snapshot(root, slot, screening, recovery=recovering)
+            if hourly and not slot["final"] and not screening["hourly_crossings"]:
+                record.update(status="scanned", available_symbols=total-len(missing))
+                state["hourly_baseline"] = dict(session=slot["session"], readings=readings)
+                save_json(root / "state.json", state)
+                return 0
             app_token, user_key = load_credentials()
             if preview: guard_preview(slot,clock)
         except PreviewExpired:
-            record.update(status='expired',expired=clock().isoformat(),reason='Scheduled close reached before HTTP; no preview sent.')
+            record.update(status='expired',expired=clock().isoformat(),reason='Preview window ended before HTTP; no preview sent.')
             save_json(root / 'state.json',state)
             log(root,clock(),record['reason'],identity)
             return 0
@@ -530,18 +556,22 @@ def run_once(root, now=None, *, clock=None):
             # No redundant operational alert for symbol failures or accepted partials.
             if not recovering and not preview: failure_alert(root, state, record, identity, now)
             return 1
+        if hourly:
+            state["hourly_baseline"] = dict(session=slot["session"], readings=readings)
         record.update(status="attempting", attempted=now.isoformat(), retry_after=0,
-                      available_symbols=len(SYMBOLS)-len(missing))
+                      available_symbols=total-len(missing))
         save_json(root / "state.json", state)
         try:
             if preview:
                 from market_sentinel.preclose import TITLE as preview_title
+                if hourly and not slot["final"]:
+                    from market_sentinel.hourly import TITLE as preview_title
                 _send_message(app_token,user_key,preview_title,body,monospace=True,
                               before_request=lambda:guard_preview(slot,clock))
             else:
                 _send_message(app_token, user_key, TITLE, body, monospace=True)
         except PreviewExpired:
-            record.update(status='expired',expired=clock().isoformat(),reason='Scheduled close reached before HTTP; no preview sent.')
+            record.update(status='expired',expired=clock().isoformat(),reason='Preview window ended before HTTP; no preview sent.')
             save_json(root / 'state.json',state)
             log(root,clock(),record['reason'],identity)
             return 0
@@ -561,7 +591,7 @@ def run_once(root, now=None, *, clock=None):
         state["last_failure"] = current_failure(state)
         save_json(root / "state.json", state)
         log(root, now, ("Recovery update" if recovering else "Market report") +
-            f" {len(SYMBOLS)-len(missing)}/19 API accepted; phone receipt not confirmed.", identity)
+            f" {total-len(missing)}/{total} API accepted; phone receipt not confirmed.", identity)
         return 0
 
 
