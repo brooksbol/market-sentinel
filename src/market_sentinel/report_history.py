@@ -15,7 +15,7 @@ from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from market_sentinel.universe import SYMBOLS
+from market_sentinel.universe import ARISTOPAPER_SYMBOLS, SYMBOLS
 
 RUNTIME = Path.home() / "Library/Application Support/Market Sentinel/automatic-reports"
 SLOT = re.compile(r"(\d{4}-\d{2}-\d{2})-(opening|closing)")
@@ -241,8 +241,9 @@ def detail_page(root, identity):
         rows.append(cells)
         details.append(extra)
         observed.append(row.get('symbol'))
-    if len(observed) != len(SYMBOLS) or set(s for s in observed if isinstance(s, str)) != set(SYMBOLS):
-        content += '<p class="notice">Incomplete or inconsistent symbol coverage: expected all 19 configured symbols exactly once. Missing results are unknown.</p>'
+    symbols = ARISTOPAPER_SYMBOLS if summary.get("configured_symbols") == len(ARISTOPAPER_SYMBOLS) else SYMBOLS
+    if len(observed) != len(symbols) or set(s for s in observed if isinstance(s, str)) != set(symbols):
+        content += f'<p class="notice">Incomplete or inconsistent symbol coverage: expected all {len(symbols)} configured symbols exactly once. Missing results are unknown.</p>'
     if summary.get('status') not in ('complete', 'complete_with_warnings'):
         content += '<p class="notice">Report is incomplete or its completion status is unavailable. Missing signals are unknown, not zero.</p>'
     content += '<h2>Stochastic 14-3-3 results</h2><p>Retained K and D values; no recalculation. Unknown means unavailable or unrecorded.</p>'

@@ -20,7 +20,7 @@ from market_sentinel.daily_report import TITLE, format_daily_report
 from market_sentinel.pushover import _send_message, load_credentials, validate_message
 from market_sentinel.tradier import TradierError, _get_json, fetch_history, load_token
 from market_sentinel.tradier_report import LABEL, NOTICE, history_report
-from market_sentinel.universe import SYMBOLS
+from market_sentinel.universe import ARISTOPAPER_SYMBOLS, SYMBOLS
 
 ET = ZoneInfo("America/New_York")
 LABEL_JOB = "com.market-sentinel.daily-reports"
@@ -157,7 +157,7 @@ def failed_symbol(symbol, error, *, attempted=True):
                 evidence_timestamp=datetime.now(timezone.utc).isoformat())
 
 
-def acquire_screening(token, cutoff, sessions, previous=None):
+def acquire_screening(token, cutoff, sessions, previous=None, *, symbols=SYMBOLS):
     """Retain verified same-slot observations; fetch only unresolved symbols.
 
     One symbol cannot abort its peers. Access/quota failures stop further requests.
@@ -172,7 +172,7 @@ def acquire_screening(token, cutoff, sessions, previous=None):
     elif any(str(expected[0]+timedelta(days=n)) not in sessions for n in range((cutoff-expected[0]).days+1)):
         context_error = ScheduleError("Incomplete recent exchange calendar.")
     results, stopped = [], None
-    for symbol in SYMBOLS:
+    for symbol in symbols:
         prior = cached.get(symbol)
         if prior and prior["status"] in ("calculated", "calculated_with_warnings"):
             results.append(prior)
@@ -193,7 +193,7 @@ def acquire_screening(token, cutoff, sessions, previous=None):
                 raise ScheduleError("Unavailable indicator/comparison; symbol unavailable.")
             if report.get("symbol") != symbol:
                 raise ScheduleError("Calculated symbol identity mismatch.")
-            check = [report] + [dict(symbol=other, status="failed") for other in SYMBOLS if other != symbol]
+            check = [report] + [dict(symbol=other, status="failed") for other in symbols if other != symbol]
             format_daily_report(screening_result(cutoff, check), compact=True)
             report["evidence_timestamp"] = datetime.now(timezone.utc).isoformat()
             results.append(report)
@@ -213,6 +213,9 @@ def notification_body(screening, slot, *, recovery=False):
         raise ScheduleError("Report session does not match the scheduled completed-session target.")
     prefix = "UPDATE " if recovery else ""
     body = f"{prefix}{slot['kind'].capitalize()} {slot['observation']} ET\n" + format_daily_report(screening, compact=True)
+    if screening["summary"]["configured_symbols"] == len(ARISTOPAPER_SYMBOLS):
+        validate_message(TITLE, body)
+        return body
     if screening["summary"]["usable_latest_symbols"] < len(SYMBOLS):
         kinds = sorted({row.get("failure_kind", "unavailable") for row in screening["results"] if "latest" not in row})
         body += "\nReasons: " + ",".join(kinds)
@@ -505,9 +508,15 @@ def run_once(root, now=None, *, clock=None):
                     from market_sentinel.preclose import acquire
                     screening = acquire(token,slot,sessions,clock)
                 elif previous is None:
-                    screening = acquire_screening(token, date.fromisoformat(slot["session"]), sessions)
+                    if (root / "aristopaper-hourly").is_file():
+                        screening = acquire_screening(token, date.fromisoformat(slot["session"]), sessions,
+                                                      symbols=ARISTOPAPER_SYMBOLS)
+                    else:
+                        screening = acquire_screening(token, date.fromisoformat(slot["session"]), sessions)
                 else:
-                    screening = acquire_screening(token, date.fromisoformat(slot["session"]), sessions, previous=previous)
+                    symbols = ARISTOPAPER_SYMBOLS if previous["summary"]["configured_symbols"] == len(ARISTOPAPER_SYMBOLS) else SYMBOLS
+                    screening = acquire_screening(token, date.fromisoformat(slot["session"]), sessions,
+                                                  previous=previous, symbols=symbols)
             if preview: guard_preview(slot,clock)
             screening["slot_id"] = slot["id"]
             if hourly:

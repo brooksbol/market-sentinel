@@ -1053,7 +1053,10 @@ Enable this on the Market Sentinel Mac by creating an empty
 `aristopaper-hourly` file in the automatic-report runtime directory
 (`~/Library/Application Support/Market Sentinel/automatic-reports` by default).
 Remove the file to return to the original 19-symbol pre-close preview. The
-opening and closing reports keep their existing schedules and universe.
+opening and closing reports keep their existing schedules. While enabled, new
+opening and closing slots also use the 70-symbol watchlist and the compact daily
+format below. Existing accepted reports and in-flight recovery retain their
+original universe; enabling the trial never resends an accepted slot.
 
 The trial scans the 70 symbols from Aristopaper's November 27 export 30 minutes
 after the open and hourly until the final scan 30 minutes before the scheduled
@@ -1068,3 +1071,24 @@ The watchlist is a pinned snapshot. BF.B remains unavailable under the current
 Tradier symbol validator. Fixture tests cover the trial; measure actual
 coverage and sweep duration on the Mac before relying on the hourly cadence.
 The 70-symbol sweep can require up to 140 market-data requests per slot.
+
+
+### Compact 70-symbol daily pushes — November 27, 2026
+
+While the Aristopaper trial is enabled, new opening and closing reports cover all
+70 configured symbols. Each push contains one symbol and one-decimal K per line,
+sorted by full-precision K, with unavailable scores shown as `--` at the end.
+A trailing `*` identifies a downward crossing below 20. The header distinguishes
+the observation date from the completed data session. Counts show evaluated
+coverage, known crossings, oversold (`K<20`), borderline (`20<=K<25`), overbought
+(`K>80`), unavailable evaluations and warnings. Classification and crossings use
+unrounded values; display rounding never changes them. Counts concern available
+readings only; unavailable observations are unknown, never zero signals.
+
+Prices, D, full warning/failure details and provider provenance remain in the
+retained report. No scheduled disclaimers or full state labels are repeated in
+this compact push. The complete message is checked against Pushover's 1,024
+character limit before sending. Extreme finite scores use scientific notation.
+Opening/closing timing, calendar early closes, partial recovery, send-intent
+persistence and duplicate protection are unchanged. Interim hourly crossing-only
+notifications and the final pre-close preview are unchanged.
