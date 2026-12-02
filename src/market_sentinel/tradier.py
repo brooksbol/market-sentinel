@@ -13,6 +13,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from market_sentinel.acquisition import request_slot, check_request, mark_request_started, BUDGETS
 from market_sentinel.stochastic import DailyOHLC, RangeWarning, _range_warnings, _validated
 
 BASES = {"production": "https://api.tradier.com/v1/markets/history",
@@ -199,9 +200,13 @@ def _get_json(token, environment, endpoint, parameters):
         "Authorization": "Bearer " + token, "Accept": "application/json",
         "User-Agent": "Market-Sentinel-History-Proof/0.1"})
     opener = build_opener(ProxyHandler({}), _NoRedirects())
+    request_slot(environment)
+    check_request()
+    mark_request_started()
     try:
         with opener.open(request, timeout=15) as response:
             status = response.status
+            BUDGETS[environment].observe(response.headers)
             raw = response.read(MAX_RESPONSE_BYTES + 1)
     except HTTPError as error:
         status = error.code

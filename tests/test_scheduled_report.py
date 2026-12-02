@@ -59,7 +59,7 @@ class CalendarTests(unittest.TestCase):
                 worker.normalize_calendar(payload, 2026, 11)
 
     def test_production_calendar_http_uses_existing_safe_get(self):
-        with patch("market_sentinel.tradier.build_opener") as build:
+        with patch("market_sentinel.tradier.request_slot"), patch("market_sentinel.tradier.build_opener") as build:
             response = build.return_value.open.return_value.__enter__.return_value
             response.status = 200
             response.read.return_value = json.dumps(month_payload()).encode()

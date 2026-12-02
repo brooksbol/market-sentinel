@@ -558,7 +558,7 @@ HTTPS uses normal TLS verification, no redirects/ambient proxies, a 15-second
 network timeout, a 1 MB response cap and no automatic retry. Errors suppress raw
 provider bodies, headers and credentials. Both HTTP 400 `Quota Violation` and 429
 are recognized. Production market-data quota is documented as 120/minute/token;
-sandbox 60. This command makes at most 19 sequential requests; sandbox's delayed
+sandbox 60. This command makes at most one history request per selected symbol; sandbox's delayed
 data is not equivalent evidence of production freshness.
 
 ### Bounded acceptance evidence — November 2, 2026
@@ -737,7 +737,7 @@ older waiting recovery expires with a recorded reason. Closing does not expire
 opening recovery. Unknown sends remain unknown and require explicit reconciliation;
 they do not start an automatic recovery notification chain.
 
-Publication at the scheduled minute is not guaranteed: bounded sequential network
+Publication at the scheduled minute is not guaranteed: bounded concurrent, rate-limited network
 requests/timeouts take time, sleep delays checks, and a provider may revise completed
 bars. Missing data never become stale or fabricated values.
 
@@ -1116,3 +1116,59 @@ character limit before sending. Extreme finite scores use scientific notation.
 Opening/closing timing, calendar early closes, partial recovery, send-intent
 persistence and duplicate protection are unchanged. Interim hourly crossing-only
 notifications and the final pre-close preview are unchanged.
+
+
+## Bounded concurrent acquisition — December 2, 2026
+
+Scheduled completed-session reports, hourly/pre-close scans and the historical
+report CLI use up to **four concurrent symbol lookups**, from Python's standard
+library. Only four jobs are submitted at once; completed jobs refill the window.
+A slow first symbol does not prevent other symbols from advancing. Results are
+reassembled in configured-universe order; formatting still sorts by full-precision
+K. Calculations, warnings, session validation, partial-result visibility and
+retained-success recovery are unchanged. Credential lookup occurs before the pool;
+ledger/evidence writes and Pushover delivery remain on the calling thread under
+the existing worker lock. This adds no service, dependencies or persistent cache.
+
+Concurrency does not remove provider quotas. A shared process-local request gate
+budgets **all actual Tradier GETs** (calendar, history and minute data), allowing
+90 starts per rolling minute in production and 45 in sandbox: 25% headroom below the
+[published per-token limits](https://docs.tradier.com/brokerage-api/overview/rate-limits)
+of 120/60. It also honors lower server-advertised limits and waits for quota expiry
+when response headers show no more than four requests remaining. Existing 15-second
+HTTP timeouts and 1 MB response bounds remain. The gate is shared across the four
+workers, not multiplied per worker. Other applications/processes using the same
+Tradier token also consume its quota; this local gate cannot reserve global quota
+for them. Provider quota/authentication rejection still stops the batch without
+request retries.
+
+Once such a stop is observed, no further symbols are submitted and waiting reads
+abort before HTTP; intraday jobs check again between history and minute requests.
+Already authorized/in-flight HTTP cannot be recalled, so up to four may finish;
+verified results are retained. Unstarted symbols stay explicitly unattempted.
+Preview deadlines are checked during rate waits and immediately before HTTP,
+as well as by the existing final push guard. Existing after-close preview protection, accepted/uncertain-send deduplication
+and one-update recovery behavior remain unchanged.
+
+Offline benchmark: 70 synthetic symbols, 40 ms mock latency per provider request,
+one versus four workers, with numerical/result-order equality checked after removing
+acquisition timestamps. Daily scan: **3.418 s → 0.903 s (3.79×)**. Intraday scan
+(two reads per symbol): **7.009 s → 1.867 s (3.75×)**. These mocked-I/O measurements
+exclude real provider pacing and are not a production latency guarantee. With the
+90/minute budget, a 70-read daily batch can finish within one window; a 140-read
+intraday batch spans at least two windows (roughly a minute or more). Up to four
+reads can be in flight; there is no artificial delay between requests while quota
+is available. Network latency, failures, quota waits and computation add time. The earlier manual test also had extra 1.25-second request pacing, so it is
+not a controlled production baseline.
+
+Offline tests cover actual overlap, the four-job bound, ordered results despite
+out-of-order completion, slow-first-symbol progress, auth/quota cancellation,
+shared rolling request limits, lower server quota headers, cancellation after rate waits,
+preview expiry, retained successes and serial/parallel evidence equivalence.
+
+A bounded live acquisition-only check of the active 70-symbol universe on December
+2 completed in **5.847 seconds**, making 69 provider reads and verifying 68/70
+symbols through December 1. BF.B remained unavailable under the existing validator;
+KVUE returned a provider failure. This check held the existing worker lock, sent
+no notification and wrote no ledger entry. It is one observation, not a delivery
+SLA or a controlled serial-versus-parallel production comparison.

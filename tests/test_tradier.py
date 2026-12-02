@@ -35,6 +35,7 @@ class OfflineCase(unittest.TestCase):
     def setUp(self):
         self.addCleanup(patch.stopall)
         patch.dict("os.environ", {}, clear=True).start()
+        patch("market_sentinel.tradier.request_slot").start()
         self.build = patch("market_sentinel.tradier.build_opener").start()
         self.open = self.build.return_value.open
         self.keychain = patch("market_sentinel.tradier.subprocess.run").start()
@@ -296,7 +297,7 @@ class ReportTests(OfflineCase):
                    side_effect=lambda token, **kwargs: tradier.normalize_history(payload, **kwargs)) as fetch:
             code, out, _ = self.cli(self.args() + ["--fetch"])
         self.assertEqual(code, 0)
-        self.assertEqual([call.kwargs["symbol"] for call in fetch.call_args_list], list(tradier_report.SYMBOLS))
+        self.assertCountEqual([call.kwargs["symbol"] for call in fetch.call_args_list], list(tradier_report.SYMBOLS))
         self.assertEqual(json.loads(out)["label"], "Market Sentinel — Informational Screening Results")
         self.assertIn("not a trading recommendation", json.loads(out)["notice"])
         self.assertEqual(json.loads(out)["summary"]["evaluated_symbols"], 19)

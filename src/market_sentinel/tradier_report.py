@@ -5,8 +5,10 @@ import sys
 from collections import Counter
 from datetime import date, datetime, timezone
 from pathlib import Path
+from threading import Lock
 from zoneinfo import ZoneInfo
 
+from market_sentinel.acquisition import collect_symbols
 from market_sentinel.__main__ import _SafeParser
 from market_sentinel.stochastic import stochastic_14_3_3
 from market_sentinel.tradier import TradierError, fetch_history, load_token
@@ -97,23 +99,19 @@ def main(argv=None):
     except Exception:
         print("Unable to retrieve Tradier credentials; details suppressed.", file=sys.stderr)
         return 1
-    results = []
-    acquired = 0
-    for symbol in symbols:
-        try:
-            history = fetch_history(token, symbol=symbol, environment=args.environment,
-                                    start=args.start, end=args.end, completed_through=args.completed_through)
-            acquired += 1
-            results.append(history_report(history))
-        except TradierError as error:
-            results.append(dict(symbol=symbol, status="failed", error=str(error)))
-            if error.stop_batch:  # Do not repeat rejected credentials or exceed a quota.
-                break
-        except Exception:
-            results.append(dict(symbol=symbol, status="failed", error="Unexpected calculation/report failure; details suppressed."))
-    attempted = {result["symbol"] for result in results}
-    results.extend(dict(symbol=symbol, status="not attempted after access/quota failure")
-                   for symbol in symbols if symbol not in attempted)
+    acquired_symbols, acquired_lock = set(), Lock()
+    def acquire_symbol(symbol):
+        history = fetch_history(token, symbol=symbol, environment=args.environment,
+                                start=args.start, end=args.end, completed_through=args.completed_through)
+        with acquired_lock: acquired_symbols.add(symbol)
+        return history_report(history)
+    def failed(symbol,error,*,attempted=True):
+        if not attempted:
+            return dict(symbol=symbol,status="not attempted after access/quota failure")
+        diagnostic = str(error) if isinstance(error,TradierError) else "Unexpected calculation/report failure; details suppressed."
+        return dict(symbol=symbol,status="failed",error=diagnostic)
+    results = collect_symbols(symbols,acquire_symbol,failed)
+    acquired = len(acquired_symbols)
     evaluated = [r for r in results if "latest" in r]
     incomplete = any(r["status"] not in ("calculated", "calculated_with_warnings") for r in results)
     warning_count = sum(r["warning_count"] for r in evaluated)

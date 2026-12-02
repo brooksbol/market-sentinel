@@ -16,6 +16,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from market_sentinel.acquisition import collect_symbols, MAX_WORKERS
 from market_sentinel.daily_report import TITLE, format_daily_report
 from market_sentinel.pushover import _send_message, load_credentials, validate_message
 from market_sentinel.tradier import TradierError, _get_json, fetch_history, load_token
@@ -157,7 +158,7 @@ def failed_symbol(symbol, error, *, attempted=True):
                 evidence_timestamp=datetime.now(timezone.utc).isoformat())
 
 
-def acquire_screening(token, cutoff, sessions, previous=None, *, symbols=SYMBOLS):
+def acquire_screening(token, cutoff, sessions, previous=None, *, symbols=SYMBOLS, workers=MAX_WORKERS):
     """Retain verified same-slot observations; fetch only unresolved symbols.
 
     One symbol cannot abort its peers. Access/quota failures stop further requests.
@@ -171,36 +172,34 @@ def acquire_screening(token, cutoff, sessions, previous=None, *, symbols=SYMBOLS
         context_error = ScheduleError("Insufficient verified historical calendar coverage.")
     elif any(str(expected[0]+timedelta(days=n)) not in sessions for n in range((cutoff-expected[0]).days+1)):
         context_error = ScheduleError("Incomplete recent exchange calendar.")
-    results, stopped = [], None
-    for symbol in symbols:
+    def acquire_symbol(symbol):
         prior = cached.get(symbol)
         if prior and prior["status"] in ("calculated", "calculated_with_warnings"):
-            results.append(prior)
-            continue
-        if stopped is not None:
-            results.append(failed_symbol(symbol, stopped, attempted=False))
-            continue
-        try:
-            if context_error: raise context_error
-            if isinstance(token, Exception): raise token
-            history = fetch_history(token, symbol=symbol, environment="production", start=expected[0],
-                                    end=cutoff, completed_through=cutoff, exclude_older=True)
-            if tuple(bar.session for bar in history.bars) != expected:
-                raise ScheduleError("Missing, stale or unexpected daily bars; symbol unavailable.")
-            report = history_report(history)
-            report["continuity"] = "Verified against Tradier regular-session calendar"
-            if report["status"] not in ("calculated", "calculated_with_warnings"):
-                raise ScheduleError("Unavailable indicator/comparison; symbol unavailable.")
-            if report.get("symbol") != symbol:
-                raise ScheduleError("Calculated symbol identity mismatch.")
-            check = [report] + [dict(symbol=other, status="failed") for other in symbols if other != symbol]
-            format_daily_report(screening_result(cutoff, check), compact=True)
-            report["evidence_timestamp"] = datetime.now(timezone.utc).isoformat()
-            results.append(report)
-        except Exception as error:
-            results.append(failed_symbol(symbol, error, attempted=not isinstance(token, Exception)))
-            if (isinstance(error, TradierError) and error.stop_batch) or isinstance(token, Exception):
-                stopped = error
+            return prior
+        if context_error: raise context_error
+        if isinstance(token, Exception): raise token
+        history = fetch_history(token, symbol=symbol, environment="production", start=expected[0],
+                                end=cutoff, completed_through=cutoff, exclude_older=True)
+        if tuple(bar.session for bar in history.bars) != expected:
+            raise ScheduleError("Missing, stale or unexpected daily bars; symbol unavailable.")
+        report = history_report(history)
+        report["continuity"] = "Verified against Tradier regular-session calendar"
+        if report["status"] not in ("calculated", "calculated_with_warnings"):
+            raise ScheduleError("Unavailable indicator/comparison; symbol unavailable.")
+        if report.get("symbol") != symbol:
+            raise ScheduleError("Calculated symbol identity mismatch.")
+        check = [report] + [dict(symbol=other, status="failed") for other in symbols if other != symbol]
+        format_daily_report(screening_result(cutoff, check), compact=True)
+        report["evidence_timestamp"] = datetime.now(timezone.utc).isoformat()
+        return report
+    # Retained successes never enter the pool and survive a later auth/quota stop.
+    retained = {symbol:row for symbol,row in cached.items() if row["status"] in ("calculated","calculated_with_warnings")}
+    missing = [symbol for symbol in symbols if symbol not in retained]
+    def failure(symbol,error,*,attempted=True):
+        return failed_symbol(symbol,error,attempted=attempted and not isinstance(token,Exception))
+    fresh = collect_symbols(missing,acquire_symbol,failure,workers=workers)
+    retained.update((row['symbol'],row) for row in fresh)
+    results = [retained[symbol] for symbol in symbols]
     return screening_result(cutoff, results)
 
 

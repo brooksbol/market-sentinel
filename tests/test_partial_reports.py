@@ -61,7 +61,7 @@ class PartialReportTests(unittest.TestCase):
         for problem in ('invalid', 'missing'):
             with self.subTest(problem=problem), patch.object(worker, 'fetch_history', side_effect=self.provider):
                 self.failures = {'XOM': problem}
-                report = ACQUIRE('synthetic', date(2026,10,30), support.sessions())
+                report = ACQUIRE('synthetic', date(2026,10,30), support.sessions(), workers=1)
                 self.assertEqual(report['summary']['usable_latest_symbols'], 18)
                 bad = next(row for row in report['results'] if row['symbol']=='XOM')
                 self.assertNotIn('latest', bad)
@@ -93,7 +93,7 @@ class PartialReportTests(unittest.TestCase):
         for message in ('Tradier authentication/entitlement rejected.', 'Tradier rate limit reached.'):
             with self.subTest(message=message), patch.object(worker, 'fetch_history', side_effect=self.provider) as fetch:
                 self.failures = {'CVX': tradier.TradierError(message, stop_batch=True)}
-                report = ACQUIRE('synthetic', date(2026,10,30), support.sessions())
+                report = ACQUIRE('synthetic', date(2026,10,30), support.sessions(), workers=1)
                 self.assertEqual(fetch.call_count, 3)
                 self.assertEqual(report['summary']['usable_latest_symbols'], 2)
                 self.assertEqual(sum(row.get('attempted') is False for row in report['results']), 16)
@@ -244,7 +244,7 @@ class PartialReportTests(unittest.TestCase):
                 if history.symbol=='XOM': row['latest']['k'] = float('nan')
                 return row
             calculate.side_effect = result
-            report = ACQUIRE('synthetic', date(2026,10,30), support.sessions())
+            report = ACQUIRE('synthetic', date(2026,10,30), support.sessions(), workers=1)
         self.assertEqual(report['summary']['usable_latest_symbols'], 18)
         self.assertNotIn('latest', next(row for row in report['results'] if row['symbol']=='XOM'))
 

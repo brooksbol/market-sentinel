@@ -7,6 +7,7 @@ from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+from market_sentinel.acquisition import collect_symbols, check_request, MAX_WORKERS
 from market_sentinel.stochastic import DailyOHLC, _validated, _range_warnings, stochastic_14_3_3
 from market_sentinel.tradier import TradierError, _get_json, fetch_history
 from market_sentinel.universe import ARISTOPAPER_SYMBOLS, SYMBOLS
@@ -70,7 +71,7 @@ def validate(report, slot):
         elif 'latest' in r: raise TradierError('Unavailable preview must not contain substituted values.')
 
 
-def acquire(token, slot, sessions, clock):
+def acquire(token, slot, sessions, clock, *, workers=MAX_WORKERS):
     from market_sentinel.scheduled_report import failed_symbol, screening_result
     day = date.fromisoformat(slot['session'])
     hours = sessions[str(day)]
@@ -84,43 +85,42 @@ def acquire(token, slot, sessions, clock):
         context = TradierError('Insufficient verified preview history calendar.')
     elif any(str(expected[0]+timedelta(days=n)) not in sessions for n in range((day-expected[0]).days+1)):
         context = TradierError('Incomplete preview history calendar.')
-    results, stopped = [], None
-    for symbol in symbols:
-        if stopped:
-            results.append(failed_symbol(symbol, stopped, attempted=False)); continue
-        try:
-            if clock() >= deadline: raise TradierError('Preview expired during acquisition.')
-            if context: raise context
-            if isinstance(token, Exception): raise token
-            history = fetch_history(token, symbol=symbol, environment='production', start=expected[0],
-                                    end=expected[-2], completed_through=expected[-2], exclude_older=True)
-            if tuple(b.session for b in history.bars) != expected[:-1]:
-                raise TradierError('Missing, stale or unexpected completed preview history.')
-            at = clock()
-            if at >= deadline: raise TradierError('Preview expired during acquisition.')
-            payload = _get_json(token,'production','timesales',dict(symbol=symbol, interval='1min',
-                start=opening.strftime('%Y-%m-%d %H:%M'),end=at.astimezone(ET).strftime('%Y-%m-%d %H:%M'),session_filter='open'))
-            candle, observed, minute_warnings = minute_candle(payload,opening,closing,clock())
-            points = stochastic_14_3_3((*history.bars,candle)); previous, current = points[-2:]
-            if any(v is None for v in (previous.k,previous.d,current.k,current.d)):
-                raise TradierError('Preview Stochastic or adjacent comparison unavailable.')
-            warnings = [dict(session=str(w.session),code=w.code,value=w.value,low=w.low,high=w.high) for w in history.warnings]
-            warnings += [dict(session=str(w.session),code=w.code,value=w.value,low=w.low,high=w.high) for w in current.warnings]
-            warning_count = len(warnings)+len(minute_warnings)
-            results.append(dict(symbol=symbol,status='calculated_with_warnings' if warning_count else 'calculated',
-                provisional_session=str(day),completed_history_through=str(expected[-2]),
-                data_timestamp=observed.isoformat(),evidence_timestamp=clock().isoformat(),
-                latest=dict(close=candle.close,k=current.k,d=current.d,crossing_available=True,
-                            crossed_below_20=current.crossed_below_20), previous_k=previous.k,
-                crossed_above_20=previous.k<20 and current.k>=20,
-                warnings=warnings,minute_warnings=minute_warnings,warning_count=warning_count,
-                provisional_bar={k:str(v) if k=='session' else v for k,v in asdict(candle).items()},
-                history_bars=[{k:str(v) if k=='session' else v for k,v in asdict(b).items()} for b in history.bars],
-                excluded_old_sessions=[str(d) for d in history.excluded_old_sessions],
-                invalid_old_sessions=[str(d) for d in history.invalid_old_sessions]))
-        except Exception as error:
-            results.append(failed_symbol(symbol,error,attempted=not isinstance(token,Exception)))
-            if isinstance(error,TradierError) and error.stop_batch or isinstance(token,Exception): stopped=error
+    def acquire_symbol(symbol):
+        if clock() >= deadline: raise TradierError('Preview expired during acquisition.')
+        if context: raise context
+        if isinstance(token, Exception): raise token
+        history = fetch_history(token, symbol=symbol, environment='production', start=expected[0],
+                                end=expected[-2], completed_through=expected[-2], exclude_older=True)
+        if tuple(b.session for b in history.bars) != expected[:-1]:
+            raise TradierError('Missing, stale or unexpected completed preview history.')
+        at = clock()
+        if at >= deadline: raise TradierError('Preview expired during acquisition.')
+        check_request()
+        payload = _get_json(token,'production','timesales',dict(symbol=symbol, interval='1min',
+            start=opening.strftime('%Y-%m-%d %H:%M'),end=at.astimezone(ET).strftime('%Y-%m-%d %H:%M'),session_filter='open'))
+        candle, observed, minute_warnings = minute_candle(payload,opening,closing,clock())
+        points = stochastic_14_3_3((*history.bars,candle)); previous, current = points[-2:]
+        if any(v is None for v in (previous.k,previous.d,current.k,current.d)):
+            raise TradierError('Preview Stochastic or adjacent comparison unavailable.')
+        warnings = [dict(session=str(w.session),code=w.code,value=w.value,low=w.low,high=w.high) for w in history.warnings]
+        warnings += [dict(session=str(w.session),code=w.code,value=w.value,low=w.low,high=w.high) for w in current.warnings]
+        warning_count = len(warnings)+len(minute_warnings)
+        return dict(symbol=symbol,status='calculated_with_warnings' if warning_count else 'calculated',
+            provisional_session=str(day),completed_history_through=str(expected[-2]),
+            data_timestamp=observed.isoformat(),evidence_timestamp=clock().isoformat(),
+            latest=dict(close=candle.close,k=current.k,d=current.d,crossing_available=True,
+                        crossed_below_20=current.crossed_below_20), previous_k=previous.k,
+            crossed_above_20=previous.k<20 and current.k>=20,
+            warnings=warnings,minute_warnings=minute_warnings,warning_count=warning_count,
+            provisional_bar={k:str(v) if k=='session' else v for k,v in asdict(candle).items()},
+            history_bars=[{k:str(v) if k=='session' else v for k,v in asdict(b).items()} for b in history.bars],
+            excluded_old_sessions=[str(d) for d in history.excluded_old_sessions],
+            invalid_old_sessions=[str(d) for d in history.invalid_old_sessions])
+    def deadline_guard():
+        if clock() >= deadline: raise TradierError('Preview expired during acquisition.')
+    def failure(symbol,error,*,attempted=True):
+        return failed_symbol(symbol,error,attempted=attempted and not isinstance(token,Exception))
+    results = collect_symbols(symbols,acquire_symbol,failure,workers=workers,guard=deadline_guard)
     # Results have differing observation times. Remove aged observations at sweep end.
     received = clock()
     results = [failed_symbol(r['symbol'],TradierError('Minute evidence aged out during preview acquisition.'))

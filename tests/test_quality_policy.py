@@ -209,7 +209,7 @@ class BatchTests(unittest.TestCase):
                     raise tradier.TradierError("Structurally invalid OHLC.")
                 return tradier.normalize_history(payload(), **kwargs)
             code, report = self.run_report(fetch)
-            self.assertEqual(calls, list(tradier_report.SYMBOLS))
+            self.assertCountEqual(calls, list(tradier_report.SYMBOLS))
             self.assertEqual(code, 1 if fail_one else 0)
             self.assertEqual(report["summary"]["status"], "incomplete" if fail_one else "complete")
             self.assertEqual(report["summary"]["evaluated_symbols"], 18 if fail_one else 19)

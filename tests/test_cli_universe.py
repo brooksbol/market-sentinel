@@ -33,7 +33,7 @@ class CLIUniverseTests(unittest.TestCase):
         code,result=self.run_cli()
         self.assertEqual(code,0)
         self.assertEqual(result['universe'],dict(requested='active',selected='aristopaper',symbols=list(ARISTOPAPER_SYMBOLS)))
-        self.assertEqual([c.kwargs['symbol'] for c in self.fetch.call_args_list],list(ARISTOPAPER_SYMBOLS))
+        self.assertCountEqual([c.kwargs['symbol'] for c in self.fetch.call_args_list],list(ARISTOPAPER_SYMBOLS))
         self.assertEqual(result['summary']['configured_symbols'],70)
         self.assertEqual(result['summary']['usable_latest_symbols'],70)
         self.assertEqual(result['summary']['universe'],'aristopaper')

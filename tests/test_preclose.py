@@ -136,9 +136,11 @@ class AcquisitionTests(unittest.TestCase):
             return minutes(clock[0])
         with patch.object(p,'fetch_history',side_effect=history),patch.object(p,'_get_json',side_effect=source):
             r=p.acquire('synthetic',SLOT,support.sessions(),lambda:clock[0])
-        self.assertEqual(r['summary']['usable_latest_symbols'],1)
-        self.assertEqual([row['symbol'] for row in r['results'] if 'latest' in row],['PEP'])
-        self.assertIn('aged out',r['results'][0]['error'])
+        valid=[row for row in r['results'] if 'latest' in row]
+        self.assertGreaterEqual(len(valid),1);self.assertLessEqual(len(valid),4)
+        self.assertIn('PEP',[row['symbol'] for row in valid])
+        self.assertTrue(all((clock[0]-datetime.fromisoformat(row['data_timestamp'])).total_seconds()<=p.MAX_AGE_SECONDS for row in valid))
+        self.assertTrue(any('aged out' in row.get('error','') for row in r['results']))
 
     def test_all_oversold_large_finite_scores_fit_and_preserve_names(self):
         r=snapshot()
