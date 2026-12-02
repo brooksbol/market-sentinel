@@ -185,7 +185,7 @@ class BatchTests(unittest.TestCase):
         with patch("market_sentinel.tradier_report.load_token", return_value=SYNTHETIC_TOKEN), \
              patch("market_sentinel.tradier_report.fetch_history", side_effect=fetch), redirect_stdout(out):
             code = tradier_report.main(["--environment", "production", "--start", str(START),
-                "--end", str(END), "--completed-through", str(END), "--fetch"])
+                "--end", str(END), "--completed-through", str(END), "--universe", "original", "--fetch"])
         self.assertNotIn(SYNTHETIC_TOKEN, out.getvalue())
         return code, json.loads(out.getvalue())
 

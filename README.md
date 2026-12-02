@@ -458,9 +458,33 @@ symbol, including invalid rows after the cutoff; no row is silently discarded.
 - `tradier_report.history_report(history)` returns latest close/K/D, adjacent-bar
   crossing availability, historical crossings, warning counts/details, staleness,
   warm-up count and unavailable post-warm-up sessions.
-- `python -m market_sentinel.tradier_report ... --fetch` evaluates the fixed universe
-  once. JSON is labeled **Market Sentinel — Informational Screening Results** and
+- `python -m market_sentinel.tradier_report ... --fetch` evaluates the selected
+  universe once. `--universe active` is the default: it follows the scheduler's
+  existing `aristopaper-hourly` marker in the normal automatic-report directory.
+  While that trial is enabled, the CLI selects the same 70-symbol Aristopaper
+  watchlist; otherwise it selects the original 19. `--universe original` explicitly
+  selects the 19-symbol subset, and `--universe aristopaper` explicitly selects 70
+  without enabling the scheduled trial. Selection only reads marker metadata;
+  it never creates a marker, writes state, starts a worker or sends notifications.
+  JSON is labeled **Market Sentinel — Informational Screening Results** and
   includes a manual-review notice, UTC evidence timestamp and batch summary.
+  `universe.requested`, `universe.selected` and `universe.symbols` make the selected
+  membership explicit; summary coverage counts apply to that membership.
+  A command without `--fetch` prints the selected universe/count and reads no
+  credentials or market data. For example, this safe dry run shows the current
+  selection (add `--universe original` to inspect the 19-symbol alternative):
+
+  ```sh
+  ~/kiro/market-sentinel/.venv/bin/python -m market_sentinel.tradier_report \
+    --environment production --start 2026-11-02 --end 2026-12-01 \
+    --completed-through 2026-12-01
+  ```
+
+  Add `--fetch` only when intending live acquisition. Date validation, historical
+  range/warning semantics, partial results and access/quota stop behavior are
+  unchanged. The 70-symbol selection remains the pinned research watchlist, not
+  an automatically refreshed S&P index feed; existing symbol/provider failures
+  remain explicitly unavailable rather than being repaired by universe selection.
 
 A finite warned result is `calculated_with_warnings`; warnings alone do not make
 it incomplete. Summary statuses are `complete`, `complete_with_warnings`, or
@@ -473,7 +497,7 @@ is usable. Repeating a report may show the same crossing: no durable deduplicati
 A symbol-specific acquisition, data or calculation failure remains in the report
 and evaluation continues for other symbols. Authentication/entitlement or quota
 failure stops further requests, marking unattempted symbols explicitly. Exit 0
-means all 19 latest evaluations are usable, with warnings allowed; exit 1 means
+means every selected symbol's latest evaluation is usable, with warnings allowed; exit 1 means
 setup failure or incomplete evaluation; exit 2 means command misuse/no fetch intent.
 
 The caller certifies the completed-session cutoff. Later rows are excluded before

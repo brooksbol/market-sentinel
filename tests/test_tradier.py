@@ -278,7 +278,7 @@ class ReportTests(OfflineCase):
 
     def args(self):
         return ["--environment", "production", "--start", str(START), "--end", str(END),
-                "--completed-through", str(END)]
+                "--completed-through", str(END), "--universe", "original"]
 
     def test_no_fetch_reads_no_credentials_or_network(self):
         code, out, _ = self.cli(self.args())
@@ -334,7 +334,7 @@ class ReportTests(OfflineCase):
 
     def test_weekend_cutoff_rejected_before_credentials(self):
         args = ["--environment", "production", "--start", str(START), "--end", "2026-02-28",
-                "--completed-through", "2026-02-28", "--fetch"]
+                "--completed-through", "2026-02-28", "--universe", "original", "--fetch"]
         code, _, _ = self.cli(args)
         self.assertEqual(code, 2)
         self.keychain.assert_not_called()
