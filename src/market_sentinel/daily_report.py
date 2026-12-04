@@ -8,13 +8,13 @@ from datetime import date
 from math import isfinite
 
 from market_sentinel.pushover import PushError, _send_message, validate_message
-from market_sentinel.universe import SYMBOLS
+from market_sentinel.universe import ARISTOPAPER_SYMBOLS, SYMBOLS
 
 TITLE = "Market Sentinel — Daily Report"
 
 
 class ReportError(ValueError):
-    """Sanitized report preflight failure. Never send a partial substitute."""
+    """Sanitized report preflight failure; never silently omit a symbol."""
 
 
 def _require(condition, message):
@@ -57,8 +57,8 @@ def stochastic_state(k):
     return "Oversold" if k < 20 else "Overbought" if k > 80 else "Neutral"
 
 
-def format_daily_report(screening, *, demonstration=False):
-    """Return all 19 rows or ReportError; never mutate or repair source results.
+def format_daily_report(screening, *, demonstration=False, compact=False):
+    """Return every configured row or ReportError; never repair source results.
 
     Rows with available K sort by full-precision K then symbol. Explicit upstream
     failures or unavailable K remain visible at the end, sorted by symbol. Any
@@ -69,15 +69,16 @@ def format_daily_report(screening, *, demonstration=False):
     _require(isinstance(screening, dict), "A screening report is required.")
     summary, results = screening.get("summary"), screening.get("results")
     _require(isinstance(summary, dict) and isinstance(results, (list, tuple)), "Missing screening summary or rows.")
-    _require(len(results) == len(SYMBOLS), "Incomplete universe: all 19 symbol rows are required.")
+    symbols = ARISTOPAPER_SYMBOLS if summary.get("configured_symbols") == len(ARISTOPAPER_SYMBOLS) else SYMBOLS
+    _require(len(results) == len(symbols), "Incomplete universe: all configured symbol rows are required.")
     session = _date(summary.get("completed_session"))
-    _require(_count(summary.get("configured_symbols"), len(SYMBOLS)), "The configured universe must contain 19 symbols.")
+    _require(_count(summary.get("configured_symbols"), len(symbols)), "The configured universe size must match its symbols.")
     seen = set()
     rows, warning_count, session_warnings, crossings, evaluated = [], 0, 0, 0, 0
     for result in results:
         _require(isinstance(result, dict), "Invalid screening row.")
         symbol = result.get("symbol")
-        _require(isinstance(symbol, str) and symbol in SYMBOLS and symbol not in seen,
+        _require(isinstance(symbol, str) and symbol in symbols and symbol not in seen,
                  "Universe contains an unknown or duplicate symbol.")
         seen.add(symbol)
         status = result.get("status")
@@ -121,14 +122,14 @@ def format_daily_report(screening, *, demonstration=False):
         # hide its screening state. The source diagnostics remain untouched.
         rows.append((symbol, close, k, usable))
     usable_count = sum(row[3] for row in rows)
-    _require(seen == set(SYMBOLS), "Incomplete configured universe.")
+    _require(seen == set(symbols), "Incomplete configured universe.")
     _require(_count(summary.get("evaluated_symbols"), evaluated) and
              _count(summary.get("usable_latest_symbols"), usable_count), "Evaluation summary disagrees with symbol results.")
     acquired = summary.get("acquired_symbols")
-    _require(type(acquired) is int and evaluated <= acquired <= len(SYMBOLS), "Invalid acquisition count.")
+    _require(type(acquired) is int and evaluated <= acquired <= len(symbols), "Invalid acquisition count.")
     _require(_count(summary.get("new_downward_crossings"), crossings), "Crossing summary disagrees with symbol results.")
     _require(_count(summary.get("warning_count"), warning_count), "Warning summary disagrees with symbol results.")
-    incomplete = usable_count != len(SYMBOLS)
+    incomplete = usable_count != len(symbols)
     _require(summary.get("status") == ("incomplete" if incomplete else "complete_with_warnings" if warning_count else "complete"),
              "Summary completion/warning status is inconsistent.")
     rows.sort(key=lambda row: (row[2] is None, row[2] if row[2] is not None else 0, row[0]))
@@ -141,7 +142,7 @@ def format_daily_report(screening, *, demonstration=False):
         return f"{row[0]:<{widths[0]}} {row[1]:>{widths[1]}} {row[2]:>{widths[2]}} {row[3]:<{widths[3]}}".rstrip()
     lines = [f"{session} | {usable_count}/19 evaluated", line(headers)]
     if incomplete:
-        lines.insert(1, f"INCOMPLETE: {len(SYMBOLS)-usable_count} unavailable/failed")
+        lines.insert(1, f"INCOMPLETE: {len(symbols)-usable_count} unavailable/failed")
     lines.extend(line(row) for row in displayed)
     oversold = sum(row[2] is not None and row[2] < 20 for row in rows)
     overbought = sum(row[2] is not None and row[2] > 80 for row in rows)
@@ -158,6 +159,33 @@ def format_daily_report(screening, *, demonstration=False):
         lines.append("Not a live scheduled result. Manual review.")
     else:
         lines.append("Informational screening. Manual review.")
+    if compact:
+        def numeric(value, decimals):
+            if value is None: return "--"
+            fixed = f"{value:.{decimals}f}"
+            return fixed if len(fixed) <= 9 else f"{value:.2e}"
+        lines = [f"{session} | {usable_count}/19 available", "SYM CLOSE STOCH STATE"]
+        for symbol, close, k, _ in rows:
+            lines.append(f"{symbol:<4} {numeric(close, 2)} {numeric(k, 0)} {stochastic_state(k)}")
+        lines += [f"Crossings: {crossings} known; {len(symbols)-usable_count} unavailable",
+                  f"Oversold: {oversold} | Overbought: {overbought} (available only)",
+                  f"Warnings: {warning_count} sample; {session_warnings} on session",
+                  "Not a live scheduled result. Manual review." if demonstration else "Informational screening. Manual review."]
+        if demonstration: lines.insert(0, "DEMONSTRATION - previously verified data")
+    if symbols == ARISTOPAPER_SYMBOLS:
+        # One row per symbol; keep full precision for sorting and classification.
+        def score(value):
+            if value is None: return "--"
+            fixed = f"{value:.1f}"
+            return fixed if len(fixed) <= 6 else f"{value:.0e}"
+        lines = [f"Data {session} | {usable_count}/{len(symbols)}", "SYM K (*=cross↓)"]
+        crossed_symbols = {r["symbol"] for r in results if r.get("latest", {}).get("crossed_below_20") is True}
+        lines += [f"{symbol} {score(k)}" + ("*" if symbol in crossed_symbols else "")
+                  for symbol, _, k, _ in rows]
+        borderline = sum(k is not None and 20 <= k < 25 for _, _, k, _ in rows)
+        lines += [f"Cross↓:{crossings} OS:{oversold} Near:{borderline} OB:{overbought}",
+                  f"Unknown:{len(symbols)-usable_count} Warn:{warning_count}"]
+        if demonstration: lines.insert(0, "TEST — retained data")
     body = "\n".join(lines)
     try:
         validate_message(TITLE + (" TEST" if demonstration else ""), body)

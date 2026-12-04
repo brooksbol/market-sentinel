@@ -15,7 +15,7 @@ from test_daily_report import screening
 from test_tradier import fixture
 
 
-NOW = datetime(2026, 11, 2, 15, 0, tzinfo=worker.ET)
+NOW = datetime(2026, 11, 2, 14, 0, tzinfo=worker.ET)
 
 
 def month_payload(year=2026, month=11):
@@ -59,7 +59,7 @@ class CalendarTests(unittest.TestCase):
                 worker.normalize_calendar(payload, 2026, 11)
 
     def test_production_calendar_http_uses_existing_safe_get(self):
-        with patch("market_sentinel.tradier.build_opener") as build:
+        with patch("market_sentinel.tradier.request_slot"), patch("market_sentinel.tradier.build_opener") as build:
             response = build.return_value.open.return_value.__enter__.return_value
             response.status = 200
             response.read.return_value = json.dumps(month_payload()).encode()
@@ -136,8 +136,10 @@ class AcquisitionTests(unittest.TestCase):
         self.assertEqual(report["results"][0]["latest"]["k"], 50)
         self.assertEqual(report["results"][0]["latest"]["d"], 50)
         rows.pop()  # A stale close cannot silently become a successful report.
-        with patch.object(worker, "fetch_history", side_effect=fetch), self.assertRaisesRegex(worker.ScheduleError, "Missing, stale"):
-            worker.acquire_screening("synthetic", cutoff, days)
+        with patch.object(worker, "fetch_history", side_effect=fetch):
+            unavailable = worker.acquire_screening("synthetic", cutoff, days)
+        self.assertEqual(unavailable["summary"]["usable_latest_symbols"], 0)
+        self.assertIn("Missing, stale", unavailable["results"][0]["error"])
 
     def test_context_and_character_preflight(self):
         slot = dict(kind="opening", observation="2026-11-02", session="2026-10-30")
@@ -190,12 +192,13 @@ class WorkerTests(unittest.TestCase):
     def test_data_failure_delays_and_retries_without_false_quiet_push(self):
         self.acquire.side_effect = RuntimeError("synthetic-secret")
         self.assertEqual(worker.run_once(self.root, NOW), 1)
-        self.send.assert_not_called()
+        self.assertEqual(self.send.call_count, 1)  # Genuine operational alert, not a market report.
+        self.assertEqual(self.send.call_args.args[2], worker.FAILURE_TITLE)
         worker.run_once(self.root, NOW + timedelta(minutes=1))
         self.assertEqual(self.acquire.call_count, 1)
         self.acquire.side_effect = None
         worker.run_once(self.root, NOW + timedelta(minutes=15))
-        self.assertEqual(self.send.call_count, 1)
+        self.assertEqual(self.send.call_count, 2)  # One alert, then the recovered market report.
         self.assertNotIn("synthetic-secret", (self.root / "state.json").read_text())
 
     def test_push_ambiguous_failure_never_retried(self):
@@ -233,10 +236,11 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual([str(call.args[1]) for call in self.acquire.call_args_list],
                          ["2026-10-30", "2026-11-02", "2026-11-02", "2026-11-03", "2026-11-03", "2026-11-04"])
 
-    def test_calendar_failure_stops_before_prices_or_push(self):
+    def test_calendar_failure_stops_prices_and_sends_only_operational_alert(self):
         self.http.side_effect = RuntimeError("synthetic-secret")
         self.assertEqual(worker.run_once(self.root, NOW), 1)
-        self.acquire.assert_not_called(); self.send.assert_not_called()
+        self.acquire.assert_not_called()
+        self.assertEqual(self.send.call_args.args[2], worker.FAILURE_TITLE)
 
     def test_malformed_ledger_never_reset(self):
         (self.root / "state.json").write_text("bad")

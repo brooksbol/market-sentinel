@@ -1,18 +1,29 @@
-"""Explicit fixed-universe screening report. No notifications, state or scheduler."""
+"""Explicit selected-universe screening report. No notifications, state or scheduler."""
 
 import json
 import sys
 from collections import Counter
 from datetime import date, datetime, timezone
+from pathlib import Path
+from threading import Lock
 from zoneinfo import ZoneInfo
 
+from market_sentinel.acquisition import collect_symbols
 from market_sentinel.__main__ import _SafeParser
 from market_sentinel.stochastic import stochastic_14_3_3
 from market_sentinel.tradier import TradierError, fetch_history, load_token
 
-from market_sentinel.universe import SYMBOLS
+from market_sentinel.universe import ARISTOPAPER_SYMBOLS, SYMBOLS
 LABEL = "Market Sentinel — Informational Screening Results"
 NOTICE = "Attention signals for independent manual review; not a trading recommendation. Prices are not corrected or independently verified."
+RUNTIME = Path.home() / "Library/Application Support/Market Sentinel/automatic-reports"
+
+
+def select_universe(choice):
+    """Read the scheduler's existing opt-in marker; never create or change it."""
+    if choice == "active":
+        choice = "aristopaper" if (RUNTIME / "aristopaper-hourly").is_file() else "original"
+    return (choice, ARISTOPAPER_SYMBOLS if choice == "aristopaper" else SYMBOLS)
 
 
 def history_report(history):
@@ -37,6 +48,8 @@ def history_report(history):
         continuity="UNVERIFIED: no exchange calendar; missing sessions cannot be enumerated",
         duplicates=0, rejected=0, reordered=history.reordered,
         excluded_sessions=[str(day) for day in history.excluded_sessions],
+        excluded_old_sessions=[str(day) for day in history.excluded_old_sessions],
+        invalid_old_sessions=[str(day) for day in history.invalid_old_sessions],
         missing_volume_sessions=[str(bar.session) for bar, volume in zip(history.bars, history.volumes)
                                  if volume is None],
         adjustment="Tradier prices as supplied. Documented split-adjusted; mixed dividend-related historical close conventions accepted for screening without repair.",
@@ -57,14 +70,18 @@ def history_report(history):
 
 def main(argv=None):
     parser = _SafeParser(description=LABEL)
-    parser.add_argument("--fetch", action="store_true", help="explicitly fetch the fixed 19-symbol universe once")
+    parser.add_argument("--fetch", action="store_true", help="explicitly fetch the selected universe once")
+    parser.add_argument("--universe", choices=("active", "original", "aristopaper"), default="active",
+                        help="active follows the scheduler's trial flag (default); original selects 19; aristopaper selects 70")
     parser.add_argument("--environment", choices=("production", "sandbox"), required=True)
     parser.add_argument("--start", type=date.fromisoformat, required=True)
     parser.add_argument("--end", type=date.fromisoformat, required=True)
     parser.add_argument("--completed-through", type=date.fromisoformat, required=True,
                         help="operator-certified completed trading session; must predate today in New York")
     args = parser.parse_args(argv)
+    universe, symbols = select_universe(args.universe)
     if not args.fetch:
+        print(f"Selected universe: {universe} ({len(symbols)} symbols; selection: {args.universe}).")
         print("No data fetched or credentials read. Use --fetch only for authorized verification.")
         return 2
     today = datetime.now(ZoneInfo("America/New_York")).date()
@@ -82,33 +99,30 @@ def main(argv=None):
     except Exception:
         print("Unable to retrieve Tradier credentials; details suppressed.", file=sys.stderr)
         return 1
-    results = []
-    acquired = 0
-    for symbol in SYMBOLS:
-        try:
-            history = fetch_history(token, symbol=symbol, environment=args.environment,
-                                    start=args.start, end=args.end, completed_through=args.completed_through)
-            acquired += 1
-            results.append(history_report(history))
-        except TradierError as error:
-            results.append(dict(symbol=symbol, status="failed", error=str(error)))
-            if error.stop_batch:  # Do not repeat rejected credentials or exceed a quota.
-                break
-        except Exception:
-            results.append(dict(symbol=symbol, status="failed", error="Unexpected calculation/report failure; details suppressed."))
-    attempted = {result["symbol"] for result in results}
-    results.extend(dict(symbol=symbol, status="not attempted after access/quota failure")
-                   for symbol in SYMBOLS if symbol not in attempted)
+    acquired_symbols, acquired_lock = set(), Lock()
+    def acquire_symbol(symbol):
+        history = fetch_history(token, symbol=symbol, environment=args.environment,
+                                start=args.start, end=args.end, completed_through=args.completed_through)
+        with acquired_lock: acquired_symbols.add(symbol)
+        return history_report(history)
+    def failed(symbol,error,*,attempted=True):
+        if not attempted:
+            return dict(symbol=symbol,status="not attempted after access/quota failure")
+        diagnostic = str(error) if isinstance(error,TradierError) else "Unexpected calculation/report failure; details suppressed."
+        return dict(symbol=symbol,status="failed",error=diagnostic)
+    results = collect_symbols(symbols,acquire_symbol,failed)
+    acquired = len(acquired_symbols)
     evaluated = [r for r in results if "latest" in r]
     incomplete = any(r["status"] not in ("calculated", "calculated_with_warnings") for r in results)
     warning_count = sum(r["warning_count"] for r in evaluated)
     summary = dict(provider="Tradier", environment=args.environment, completed_session=str(args.completed_through),
-                   configured_symbols=len(SYMBOLS), acquired_symbols=acquired, evaluated_symbols=len(evaluated),
+                   universe=universe, configured_symbols=len(symbols), acquired_symbols=acquired, evaluated_symbols=len(evaluated),
                    usable_latest_symbols=sum(r["status"] in ("calculated", "calculated_with_warnings") for r in evaluated),
                    new_downward_crossings=sum(r["latest"]["crossed_below_20"] is True for r in evaluated),
                    warning_count=warning_count,
                    status="incomplete" if incomplete else "complete_with_warnings" if warning_count else "complete")
     print(json.dumps(dict(label=LABEL, notice=NOTICE, evidence_timestamp=datetime.now(timezone.utc).isoformat(),
+                          universe=dict(requested=args.universe, selected=universe, symbols=list(symbols)),
                           summary=summary, results=results), indent=2, allow_nan=False))
     return 1 if incomplete else 0
 

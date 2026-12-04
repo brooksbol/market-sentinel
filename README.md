@@ -15,8 +15,9 @@ Implemented: standalone Pushover test transport, TA-Lib Stochastic(14,3,3), pure
 crossing detection, and an explicitly invoked Tradier report for all 19 configured
 symbols. Range inconsistencies produce structured warnings without price repair.
 A pure full-universe formatter and explicitly authorized one-message Pushover
-report are also implemented. Local twice-daily launchd delivery is now commissioned
+report are also implemented. Local opening/closing launchd delivery and a bounded pre-close preview are commissioned
 and implemented, with a protected report-delivery ledger and wake/startup catch-up.
+An on-demand local browser now reads those retained reports and delivery state.
 RSI, SQLite monitoring/event persistence and automatic actionable alerts remain
 unimplemented. This is
 independent of Wheelwright's runtime, credentials and Product boundaries.
@@ -457,9 +458,33 @@ symbol, including invalid rows after the cutoff; no row is silently discarded.
 - `tradier_report.history_report(history)` returns latest close/K/D, adjacent-bar
   crossing availability, historical crossings, warning counts/details, staleness,
   warm-up count and unavailable post-warm-up sessions.
-- `python -m market_sentinel.tradier_report ... --fetch` evaluates the fixed universe
-  once. JSON is labeled **Market Sentinel — Informational Screening Results** and
+- `python -m market_sentinel.tradier_report ... --fetch` evaluates the selected
+  universe once. `--universe active` is the default: it follows the scheduler's
+  existing `aristopaper-hourly` marker in the normal automatic-report directory.
+  While that trial is enabled, the CLI selects the same 70-symbol Aristopaper
+  watchlist; otherwise it selects the original 19. `--universe original` explicitly
+  selects the 19-symbol subset, and `--universe aristopaper` explicitly selects 70
+  without enabling the scheduled trial. Selection only reads marker metadata;
+  it never creates a marker, writes state, starts a worker or sends notifications.
+  JSON is labeled **Market Sentinel — Informational Screening Results** and
   includes a manual-review notice, UTC evidence timestamp and batch summary.
+  `universe.requested`, `universe.selected` and `universe.symbols` make the selected
+  membership explicit; summary coverage counts apply to that membership.
+  A command without `--fetch` prints the selected universe/count and reads no
+  credentials or market data. For example, this safe dry run shows the current
+  selection (add `--universe original` to inspect the 19-symbol alternative):
+
+  ```sh
+  ~/kiro/market-sentinel/.venv/bin/python -m market_sentinel.tradier_report \
+    --environment production --start 2026-11-02 --end 2026-12-01 \
+    --completed-through 2026-12-01
+  ```
+
+  Add `--fetch` only when intending live acquisition. Date validation, historical
+  range/warning semantics, partial results and access/quota stop behavior are
+  unchanged. The 70-symbol selection remains the pinned research watchlist, not
+  an automatically refreshed S&P index feed; existing symbol/provider failures
+  remain explicitly unavailable rather than being repaired by universe selection.
 
 A finite warned result is `calculated_with_warnings`; warnings alone do not make
 it incomplete. Summary statuses are `complete`, `complete_with_warnings`, or
@@ -472,7 +497,7 @@ is usable. Repeating a report may show the same crossing: no durable deduplicati
 A symbol-specific acquisition, data or calculation failure remains in the report
 and evaluation continues for other symbols. Authentication/entitlement or quota
 failure stops further requests, marking unattempted symbols explicitly. Exit 0
-means all 19 latest evaluations are usable, with warnings allowed; exit 1 means
+means every selected symbol's latest evaluation is usable, with warnings allowed; exit 1 means
 setup failure or incomplete evaluation; exit 2 means command misuse/no fetch intent.
 
 The caller certifies the completed-session cutoff. Later rows are excluded before
@@ -533,7 +558,7 @@ HTTPS uses normal TLS verification, no redirects/ambient proxies, a 15-second
 network timeout, a 1 MB response cap and no automatic retry. Errors suppress raw
 provider bodies, headers and credentials. Both HTTP 400 `Quota Violation` and 429
 are recognized. Production market-data quota is documented as 120/minute/token;
-sandbox 60. This command makes at most 19 sequential requests; sandbox's delayed
+sandbox 60. This command makes at most one history request per selected symbol; sandbox's delayed
 data is not equivalent evidence of production freshness.
 
 ### Bounded acceptance evidence — November 2, 2026
@@ -619,7 +644,7 @@ the Mac is off is accepted; actionable alerts remain unimplemented.
 The Principal explicitly authorized activation on November 2, 2026. This is a
 local **LaunchAgent**, not cloud hosting. The operator must be logged into the
 Mac; sleep or power-off delays delivery until wake/login. No always-on promise
-is made. There are **two full-universe reports per regular trading day**:
+is made. There are **two completed-session reports per trading day**, plus the preview below:
 
 - **Opening, open +1 minute (normally 09:31 America/New_York):** uses the previous
   completed session, never the current intraday bar. It also recalculates that
@@ -642,15 +667,79 @@ of the Mac's time zone. Tradier's `/v1/markets/calendar` supplies regular sessio
 complete month responses are validated, historical months cached, and the current
 month refreshed daily. No assumed weekday calendar fills omitted bars.
 
-For a due slot, the worker retrieves 270 calendar days (roughly 185 trading bars)
-for each of the 19 symbols, one history request each. It verifies exact session
-coverage against the cached exchange calendar and requires usable latest K/D and
-adjacent comparisons before sending one complete report. Finite range warnings
-stay visible. It never sends a stale/partial substitute. Data, credential or
-preflight failure is recorded and checked again after 15 minutes; publication at
-16:01 is **not guaranteed**. Appearing after the regular close establishes the
-session cutoff, not that a provider can never revise its bar. Accepted closing
-reports are not resent on later corrections.
+For each due slot, the worker requests **19 contiguous completed exchange sessions**
+through the target session for all 19 symbols, one history request per symbol.
+TA-Lib STOCH(14,3,3), with both smoothing types SMA, has a 17-bar lookback:
+K/D first appear on bar 18; bar 19 supplies the adjacent-session comparison.
+The exchange calendar selects the start date, including holidays. Missing,
+invalid or unexpected in-window bars make that symbol unavailable; none are dropped,
+bridged, fabricated or replaced with older evidence. Exact-flat/unavailable
+comparisons also make only that symbol unavailable. Finite price-range warnings
+remain visible, without clamping. Warning totals and historical crossings now describe this recent window.
+
+The scheduled report's authoritative calculation basis is a fresh 19-session
+window, recorded in its evidence JSON. The general historical CLI remains strict
+about its entire explicitly requested range. Scheduled acquisition does not request
+obsolete history; if Tradier nevertheless returns dated rows before the requested
+start, only those rows are excluded before price validation. Their dates and invalid
+OHLC dates are retained as `excluded_old_sessions` and `invalid_old_sessions` in
+report evidence (no raw invalid values). Rows whose dates cannot establish their
+scope still fail closed, as do duplicate
+or out-of-order in-window rows and unexpected newer rows. Proven older rows cannot
+block the calculation even if duplicated or out of order; response size bounds
+still apply.
+
+**Numerical qualification:** the mathematical SMA dependency is finite, but TA-Lib's
+rolling sums retain start-dependent floating-point roundoff. On installed TA-Lib
+0.8.3, comparing the last two K/D values of 1,000 seeded synthetic 190-bar histories
+with fresh 19-bar calculations gave maximum absolute difference
+`1.9184653865522705e-13`, with zero changed crossings. This is measured evidence,
+not a universal error bound. A constructed exact-20 boundary produced
+`19.999999999999982` with the long history versus `20.0` with the recent window,
+changing that crossing. We explicitly adopt the recent basis, rather than promise
+bitwise historical parity or add a rounding/tolerance rule. The strict full-precision
+`previous K >= 20 and current K < 20` classification remains unchanged. Previously
+accepted reports/evidence are not recomputed or resent. Numerical regression tests
+preserve both the ordinary comparison and this boundary distinction. November 12
+verification also compared the same fresh provider observations for the 14 symbols
+whose full history remained valid: maximum last-two K/D difference was
+`1.5631940186722204e-13`, with no crossing changes. Full-history comparison for the
+other five was unavailable because of the invalid March bars. Comparing fresh data
+against the November 11 retained report showed a larger `0.07657805491755454`
+maximum K/D difference and no crossing changes; the fresh **long** calculation also
+differed from that retained evidence, so that difference cannot be attributed to
+the recent-window policy alone.
+
+**Symbol isolation (November 16, 2026):** every scheduled snapshot includes all 19
+configured symbols. Individual acquisition, validation and calculation failures are
+retained as sanitized unavailable rows; successful peers are still delivered.
+Authentication/entitlement and quota errors stop unnecessary requests; unrequested
+symbols are explicitly named, while already verified results remain available.
+Coverage (for example `18/19 available`) and known crossing counts are separate from
+unavailable evaluations. Zero known crossings with missing evaluations does not mean
+no signal. Compact scheduled text preserves K ordering, closing prices, states,
+warning counts and every symbol within Pushover's 1,024-character limit. Very wide
+numbers use scientific display notation, with classification and sorting based on
+full precision. All-symbol failure sends one `0/19 available` report with unavailable
+rows, reason categories and recovery status, rather than only an error alert.
+Detailed sanitized symbol reasons and acquisition timestamps remain in report JSON.
+
+**Bounded recovery:** per-slot progress retains verified results for exactly the
+same slot and completed session. Only unresolved symbols are fetched after each
+15-minute backoff; new successes are retained even if another symbol still fails.
+The initial snapshot is immutable. An accepted partial/unavailable report starts a
+separate `<slot>:recovery` delivery identity in the ledger. Incomplete recovery updates
+status/progress silently; when every symbol is verified, at most one `UPDATE Opening`
+or `UPDATE Closing` notification identifies the original observation date. Retained
+successes are not refreshed, so per-symbol acquisition timestamps can differ; no
+other session's data is reused. Before a newer report of the same type runs, any
+older waiting recovery expires with a recorded reason. Closing does not expire
+opening recovery. Unknown sends remain unknown and require explicit reconciliation;
+they do not start an automatic recovery notification chain.
+
+Publication at the scheduled minute is not guaranteed: bounded concurrent, rate-limited network
+requests/timeouts take time, sleep delays checks, and a provider may revise completed
+bars. Missing data never become stale or fabricated values.
 
 Runtime files are protected (directory 0700, files 0600) outside the checkout:
 
@@ -660,19 +749,55 @@ Runtime files are protected (directory 0700, files 0600) outside the checkout:
   intent/acceptance. **Preserve this file**; deleting/resetting it can duplicate
   reports or lose recovery history. This small report ledger is not the planned
   SQLite event/monitoring subsystem.
-- `YYYY-MM-DD-opening.json` / `...-closing.json`: evaluated screening evidence.
+- `YYYY-MM-DD-opening.json` / `...-closing.json`: initial screening evidence.
+- `...-progress.json`: atomically updated same-slot recovery progress; successfully
+  evaluated symbol rows are retained unchanged. `...-recovery.json`: immutable full
+  recovery evidence. A timestamp suffix preserves any already-existing snapshot;
+  each delivery entry's `evidence_file` records the exact file used. No old report
+  files or ledger entries are overwritten/reset by installation.
 - `worker.log` (bounded, one rotated predecessor) and `launchd.log`: sanitized
-  diagnostics. `last_failure` in status distinguishes delayed/failed acquisition
-  from a quiet successful report; this slice has no independent failure-push service.
+  diagnostics. Per-slot `last_failure`, `last_attempt`, `retry_after`, failure count
+  and recovery time retain acquisition outcomes independently of delivery status.
+  Top-level `last_failure` summarizes unresolved acquisition failures.
 
-A nonblocking file lock prevents overlapping workers. Missed slots since activation
-are recovered chronologically, at most **one report per minute**, without silently
-skipping days. Intent is atomically persisted/fsynced **before** push HTTP; accepted
-slots are never ordinarily resent. A crash during send, timeout, rejection or other
-push failure leaves that slot unknown and **does not automatically retry**. Inspect
-the phone and ledger before separately authorizing manual reconciliation. Subsequent
-slots remain independent. API acceptance never proves phone receipt. Local storage
-failure or missing/locked Keychain can still require operator attention.
+A nonblocking file lock prevents overlapping workers. At most **one eligible report
+acquisition per invocation/minute tick** runs. Never-attempted due slots run before
+retries; otherwise the least recently attempted eligible slot runs first (due time
+breaks ties). An opening failure therefore cannot monopolize the closing slot, even
+when its backoff expires. All missed slots remain eligible for recovery; holidays,
+early closes, schedules and wake/login catch-up are unchanged. Legacy global
+pre-send backoff/failure is attached to its pending slot on upgrade without resetting
+the ledger. Calendar acquisition failure, which prevents verified slot selection,
+retains a shared 15-minute backoff.
+
+**One notification experience:** symbol failures produce the partial or unavailable
+market report, with no redundant `report unavailable` alert for that attempt.
+Operational alerts remain for failures that prevent constructing/delivering a report
+at all (for example calendar selection or preflight/persistence failures). Accepted
+partial reports do not generate further operational pushes during recovery; genuine
+recovery failures remain in protected status/logs. Existing alert identities remain
+intact across upgrade. Calendar failures have one alert identity per Eastern date;
+other pre-report failures have one per slot. Credentials must be available for any
+phone notification; protected status/logs remain available when push reporting fails.
+
+The existing version-1 ledger accepts additive recovery metadata. Legacy accepted
+or uncertain slots without a recovery identity are terminal: upgrade does not replay
+them or infer recovery from an old failure alert. Legacy pending slots may deliver a
+new partial snapshot without repeating their earlier failure alert. No reset or
+scheduler reinstallation is used.
+
+For both market reports and operational alerts, intent is atomically persisted/fsynced
+**before** push HTTP. Acceptance is recorded separately. Accepted sends are never
+ordinarily resent. A crash during send, timeout, rejection or other send exception
+leaves acceptance unknown and **does not automatically retry that notification**.
+Interrupted intents become unknown on recovery. Inspect the phone and ledger before
+separately authorizing manual reconciliation. Unknown failure-alert delivery does not
+stop market-data retries or a later recovered report. A successfully accepted full
+initial report or recovery update
+records recovery while preserving its failure history. Original and recovery-update
+acceptance remain separate; neither proves phone receipt. Subsequent report slots
+remain independent. API acceptance never proves phone receipt. Local storage failure
+or missing/locked Keychain can still require operator attention.
 
 Inspect operation (no notifications sent by `--status`):
 
@@ -692,8 +817,8 @@ Installation refuses to overwrite an existing ledger or LaunchAgent. It creates
 checkout's absolute virtual-environment Python and working directory; no secrets
 are in the plist. Keep the checkout/venv at that location. The worker uses the
 existing protected Keychain credentials, with no account/order endpoints or new
-credentials. It sends only scheduled universe reports, with unchanged Pushover
-settings. To stop, preserving the ledger:
+credentials. It sends scheduled universe reports and bounded operational failure alerts, using
+the existing Pushover transport. To stop, preserving the ledger:
 
 ```sh
 launchctl bootout gui/$(id -u)/com.market-sentinel.daily-reports
@@ -702,7 +827,7 @@ launchctl bootout gui/$(id -u)/com.market-sentinel.daily-reports
 To resume the preserved installation, use `launchctl bootstrap gui/$(id -u)` with
 the existing plist path (rather than `--install`). A future cloud deployment and
 SQLite/event deduplication remain separate decisions. Offline tests cover calendar
-validation, holiday/early-close/DST boundaries, chronological replay, full coverage,
+validation, holiday/early-close/DST boundaries, independent catch-up, full coverage,
 stale-data delay, accepted/ambiguous sends, intent-before-HTTP, locking and secret
 redaction. [Tradier calendar](https://docs.tradier.com/market-data/get-market-calendar)
 and the installed macOS `launchd.plist(5)` wake semantics were verified November 2,
@@ -716,6 +841,209 @@ new crossings and 13 sample warnings (zero on session), fit in 712 ASCII
 characters/UTF-8 bytes, and was accepted by Pushover. This verifies launchd-to-API
 operation; phone receipt for this newly automatic report still requires independent
 operator confirmation. Future closing-bar publication time remains unverified.
+
+## Pre-close preview — close minus 30 minutes
+
+Commissioned November 20, 2026. The existing minute LaunchAgent also checks one
+`YYYY-MM-DD:preclose` identity, due 30 minutes before the exchange calendar's
+regular-session close: normally **15:30 Eastern / 13:30 Mountain**; a 13:00 Eastern
+early close moves it to **12:30 Eastern / 10:30 Mountain**. Holidays/weekends have
+no slot. Opening and closing schedules and completed-session calculations are
+unchanged. No separate service, credentials, options-chain acquisition or trade
+capability is added. The push prompts the operator to review chains independently.
+
+The preview is **provisional**, not a completed daily signal. For each symbol,
+Tradier production `markets/history` supplies 18 verified contiguous completed
+exchange sessions; `markets/timesales` supplies today's regular-session `1min`
+OHLC with `session_filter=open`. The developing daily bar uses the first minute's
+open, maximum high, minimum low and latest returned close. The newest minute may
+still be forming. Its bucket-start timestamp is shown conservatively as the data
+time, **not** an independently verified last-trade timestamp. The data-time range
+across available symbols is in Eastern Time. A minute must be no more than 180
+seconds old when acquisition completes; timestamps, exact session-long minute
+continuity, daily-history calendar coverage and positive/finite OHLC are checked.
+Missing minutes are unavailable, never assumed to mean no trades or filled.
+Finite out-of-range prices retain structured warnings and are not clamped.
+
+TA-Lib STOCH(14,3,3), SMA/SMA, runs on the 18 completed bars plus exactly one
+provisional bar. The previous K is computed from the same sequence. The push lists
+all known oversold names (`K < 20`) by **full-precision K**, with symbol tie breaks;
+rounding is display only. It names unavailable symbols and reports coverage.
+Endpoint comparisons describe below-20 or back-at/above-20 changes **since the
+previous completed close**. They do not claim an observed crossing tick, the full
+intraday path, or that a provisional condition will persist to the close. Missing
+symbol evaluations do not imply no signal. Evidence retains per-symbol timestamps,
+completed inputs, the provisional candle, comparisons and warnings. Its
+`completed_session` remains the prior completed day; `provisional_session`
+identifies today explicitly, avoiding a false claim that today's candle is final.
+
+Preview work takes priority over old report-recovery work during its short window.
+Partial and even zero-coverage previews disclose unavailable evaluations using the
+existing symbol-isolation policy. There is **one push**, no recovery-update chain
+for an accepted preview. Pre-send failures can retry after the existing 15-minute
+backoff, obtaining fresh intraday inputs rather than reusing an old partial candle.
+Accepted and uncertain sends never automatically resend. Operational preview
+failures are retained in state/logs, without a redundant failure push.
+
+**Hard expiry:** no preview catch-up is created at/after the scheduled close.
+Waiting previews become `expired` with a reason. Expiry is checked before and after
+acquisition, after credential lookup, and by an optional transport callback after
+request preparation immediately before HTTP begins. That known no-send outcome is
+recorded as expired, while an actual transport exception remains unknown. Original
+opening/closing paths do not use the callback. An HTTP request started before the
+close may be accepted or reach a phone afterward; neither provider/device latency
+nor phone receipt is controlled or guaranteed. Sleep/login and retries can deliver
+only while the preview window is still open. Installation adds no LaunchAgent and
+preserves existing report JSON, logs and ledger entries. Version-1 ledger metadata
+adds `kind=preclose`, `expires`, and the terminal `expired` status for this slot.
+
+### Provider verification and precise coverage gap
+
+Official [Tradier market-data documentation](https://docs.tradier.com/brokerage-api/market-data)
+describes production real-time equities and 1-minute time-and-sales data (20 days
+with the open-session filter); sandbox data are delayed. Existing production market
+data credentials support the endpoint. A bounded **retrospective** November 20
+probe requested data through the 15:29 Eastern bucket, representing the moment just
+before the normal preview. Thirteen of 19 symbols supplied usable history and
+contiguous regular-session inputs. This verifies the acquisition/calculation path,
+not live pre-close publication latency or a complete-universe availability SLA.
+
+The six unavailable symbols had missing minute intervals. Follow-up reads over
+09:30–15:29 Eastern observed: CLX 358/360 intervals (missing 10:42, 14:10); ADM
+358/360 (10:42, 11:58); SWK 350/360; SHW 357/360; APD 345/360; TROW 355/360.
+For these follow-up responses there were no invalid OHLC, time/epoch disagreements
+or duplicates in the five fully classified diagnostics; ADM's successful second
+follow-up established its two missing intervals. Raw runtime evidence and complete
+missing-minute lists remain protected outside Git. Tradier has not supplied a
+verified empty-minute meaning, so absent intervals cannot prove the daily high/low.
+No quote fallback with unverified regular-session scope or historical daily-bar
+substitution masks this gap. Partial coverage remains explicit, as commissioned.
+
+### Synthetic sample — not sent
+
+```text
+Pre-close preview 2026-11-02
+PROVISIONAL | 18/19 available
+Data: 15:30:00–15:30:00 ET (minute buckets)
+Oversold (K<20): 3 known
+ADM K 3.00
+IBM K 3.00
+XOM K 3.01
+Below 20 vs prior close: ADM,IBM,XOM
+Back >=20 vs prior close: none known
+Unavailable: CLX
+Warnings: 0 | missing signals unknown
+Crossings provisional; intraday path unobserved.
+Informational. Review option chains independently.
+```
+
+This synthetic sample is 389 characters, within Pushover's 1,024-character limit.
+Offline tests cover normal/early-close/holiday/DST selection, missing/stale/sparse
+inputs, partial and zero coverage, quota stops, warnings, calculation and sorting,
+restart/uncertain-send deduplication, expiry during acquisition/credentials/request
+preparation, and the unchanged closing report running after an expired preview.
+
+## Local report history — read-only browser
+
+Install the `sentinel` console command using the Mac's existing Market Sentinel
+Python environment. From this checkout, run this one installation command:
+
+```sh
+~/kiro/market-sentinel/.venv/bin/python -m pip install --no-deps . && ln -sfn ~/kiro/market-sentinel/.venv/bin/sentinel ~/.local/bin/sentinel
+```
+
+`~/.local/bin` is already on this Mac's PATH. The installed command uses the
+existing virtual environment; it does not need the checkout, its working directory
+or `PYTHONPATH` at runtime. No new runtime dependency is added. After source
+updates, repeat the installation command. No scheduler installation is involved.
+
+From any directory, run:
+
+```sh
+sentinel
+```
+
+It starts the loopback server and opens **http://127.0.0.1:8765/** in the default
+browser. An occupied port fails clearly without opening a browser. If browser
+opening fails, the server remains available at the printed URL.
+The list shows newest scheduled slots
+first, with opening and closing kept separate even when their completed data
+session matches. Open a row for all retained symbol results, full-precision K/D,
+crossings, individual warnings and source details. Refresh to reread the files;
+Ctrl-C stops the viewer. `--port 8766` selects another local port. An existing
+alternate report directory may be selected with `--reports-dir /path/to/reports`.
+The viewer uses the standard library and does not require TA-Lib to read reports.
+The original `python -m market_sentinel.report_history` entry remains available
+without automatic browser opening.
+
+The existing `automatic-reports` JSON files and `state.json` are the only data
+sources. No directory, database, browser storage, report cache or retention policy
+is created. Opening a page never acquires data, reads provider credentials,
+sends a message, modifies a ledger, retries a delivery or starts another service.
+No Wheelwright dependency or integration is introduced.
+
+The report is the artifact, independent of Pushover's compact notification.
+The page renders retained substantive data, not a reconstructed push message.
+Evidence timestamps are source report metadata; an exact notification-generation
+time is not independently recorded. The attempt marker is the worker's recorded
+invocation clock, not an exact HTTP-start time. `accepted` means Pushover API
+acceptance; `unknown` includes rejection or uncertain acceptance. Device receipt
+is **not recorded**. A retained report can precede its ledger entry. Missing,
+malformed, oversized (above 16 MiB per JSON file), or disagreeing records remain
+visible as unavailable/inconsistent; the viewer never repairs them. Report and
+ledger reads are separate snapshots and are not an atomic pair. The history covers
+retained scheduled reports, not every failed acquisition or a separate delivered
+crossing-alert archive. Historical crossings shown in source details are retained
+sample observations, not proof that an alert was sent.
+
+Access binds only to `127.0.0.1`. Host/origin checks, escaped text, no-store
+responses and explicit GET routes restrict local serving; there is no general
+directory browser, write operation, third-party asset or request log. This is for
+a trusted single-user Mac: loopback is not per-user authentication. Do not expose
+it through a proxy/tunnel or change it into a LAN/cloud service. The existing
+scheduler and phone delivery work independently of the viewer being open.
+
+### Reuse assessment — November 4, 2026
+
+[Pushover's browser client](https://pushover.net/clients/desktop) can display
+messages delivered to that browser. Its [Open Client API](https://pushover.net/api/client)
+is also available to third-party device clients, but retrieves **pending messages
+for a registered device**, not a durable archive of previously delivered messages.
+It requires account login/session secrets, device registration and desktop
+licensing, and expects clients to store messages and update receipt progress.
+[Delivered messages are removed from Pushover's servers](https://pushover.net/privacy).
+The existing application token/user-key transport is not an archive-reading API.
+
+The sent message already contains the compact 19-symbol table, without truncation,
+but omits D, precise K, per-symbol crossing flags and full warning records. A
+Pushover-backed history would add credentials, synchronization and local message
+storage while still lacking those retained report details. This slice therefore
+uses **existing Market Sentinel artifacts** for content and the existing ledger
+for known delivery outcomes. Pushover continues to own phone notification delivery;
+no client synchronization, routing, acknowledgments or device management is added.
+
+`report_history.read_history`, `report` and `ledger` read data without HTML,
+provider access or application startup. HTML rendering and the local HTTP handler
+are separate consumers. These are small internal Python functions, not a newly
+published API. A future Wheelwright v2 web consumer could use an explicitly
+designed read interface around this capability without Market Sentinel importing
+or starting Wheelwright, and without either application requiring the other to
+start. No remote endpoint, cross-application contract or v2 integration is part
+of this slice.
+
+Verification: 200 offline tests passed on Python 3.14.10, including 19 viewer
+tests and all existing acquisition, scheduler and Pushover tests. Synthetic
+Safari list/detail navigation, all 19 symbol rows, warning expansion and the
+separate acceptance record were exercised. No live acquisition, credentials,
+notification, scheduler change or production-history mutation was used.
+
+Launcher follow-up: 204 offline tests passed both against source and the installed
+package, including browser-after-bind, occupied-port failure, browser failure and
+Ctrl-C cleanup. Installed `sentinel` was invoked from `/tmp` without `PYTHONPATH`;
+default-browser opening, existing report-directory selection, clean exit and port
+release were verified. Installation reused the existing Python 3.14 environment;
+all ten pre-existing operational modules remain byte-identical. No new daemon,
+LaunchAgent, notification or report/ledger mutation was introduced.
 
 ## Security and operational boundaries
 
@@ -742,3 +1070,105 @@ Verified November 1, 2026 (Mountain Time):
   required or performed by this repository bootstrap.
 - [Python support status](https://devguide.python.org/versions/): use a maintained
   runtime. Provider terms and prices may change.
+
+## Hourly Aristopaper trial
+
+Enable this on the Market Sentinel Mac by creating an empty
+`aristopaper-hourly` file in the automatic-report runtime directory
+(`~/Library/Application Support/Market Sentinel/automatic-reports` by default).
+Remove the file to return to the original 19-symbol pre-close preview. The
+opening and closing reports keep their existing schedules. While enabled, new
+opening and closing slots also use the 70-symbol watchlist and the compact daily
+format below. Existing accepted reports and in-flight recovery retain their
+original universe; enabling the trial never resends an accepted slot.
+
+The trial scans the 70 symbols from Aristopaper's November 27 export 30 minutes
+after the open and hourly until the final scan 30 minutes before the scheduled
+close. The final scan uses the existing pre-close Pushover slot. Interim scans
+send one grouped message only when provisional Stochastic %K falls below 20
+from a verified reading of at least 20. Comparisons use the last valid scan
+from that session, or the prior completed session before the first valid scan.
+The retained snapshot includes all rows and crossings even when the push is
+abbreviated to fit. A missing observation does not reset the comparison.
+
+The watchlist is a pinned snapshot. BF.B remains unavailable under the current
+Tradier symbol validator. Fixture tests cover the trial; measure actual
+coverage and sweep duration on the Mac before relying on the hourly cadence.
+The 70-symbol sweep can require up to 140 market-data requests per slot.
+
+
+### Compact 70-symbol daily pushes — November 27, 2026
+
+While the Aristopaper trial is enabled, new opening and closing reports cover all
+70 configured symbols. Each push contains one symbol and one-decimal K per line,
+sorted by full-precision K, with unavailable scores shown as `--` at the end.
+A trailing `*` identifies a downward crossing below 20. The header distinguishes
+the observation date from the completed data session. Counts show evaluated
+coverage, known crossings, oversold (`K<20`), borderline (`20<=K<25`), overbought
+(`K>80`), unavailable evaluations and warnings. Classification and crossings use
+unrounded values; display rounding never changes them. Counts concern available
+readings only; unavailable observations are unknown, never zero signals.
+
+Prices, D, full warning/failure details and provider provenance remain in the
+retained report. No scheduled disclaimers or full state labels are repeated in
+this compact push. The complete message is checked against Pushover's 1,024
+character limit before sending. Extreme finite scores use scientific notation.
+Opening/closing timing, calendar early closes, partial recovery, send-intent
+persistence and duplicate protection are unchanged. Interim hourly crossing-only
+notifications and the final pre-close preview are unchanged.
+
+
+## Bounded concurrent acquisition — December 2, 2026
+
+Scheduled completed-session reports, hourly/pre-close scans and the historical
+report CLI use up to **four concurrent symbol lookups**, from Python's standard
+library. Only four jobs are submitted at once; completed jobs refill the window.
+A slow first symbol does not prevent other symbols from advancing. Results are
+reassembled in configured-universe order; formatting still sorts by full-precision
+K. Calculations, warnings, session validation, partial-result visibility and
+retained-success recovery are unchanged. Credential lookup occurs before the pool;
+ledger/evidence writes and Pushover delivery remain on the calling thread under
+the existing worker lock. This adds no service, dependencies or persistent cache.
+
+Concurrency does not remove provider quotas. A shared process-local request gate
+budgets **all actual Tradier GETs** (calendar, history and minute data), allowing
+90 starts per rolling minute in production and 45 in sandbox: 25% headroom below the
+[published per-token limits](https://docs.tradier.com/brokerage-api/overview/rate-limits)
+of 120/60. It also honors lower server-advertised limits and waits for quota expiry
+when response headers show no more than four requests remaining. Existing 15-second
+HTTP timeouts and 1 MB response bounds remain. The gate is shared across the four
+workers, not multiplied per worker. Other applications/processes using the same
+Tradier token also consume its quota; this local gate cannot reserve global quota
+for them. Provider quota/authentication rejection still stops the batch without
+request retries.
+
+Once such a stop is observed, no further symbols are submitted and waiting reads
+abort before HTTP; intraday jobs check again between history and minute requests.
+Already authorized/in-flight HTTP cannot be recalled, so up to four may finish;
+verified results are retained. Unstarted symbols stay explicitly unattempted.
+Preview deadlines are checked during rate waits and immediately before HTTP,
+as well as by the existing final push guard. Existing after-close preview protection, accepted/uncertain-send deduplication
+and one-update recovery behavior remain unchanged.
+
+Offline benchmark: 70 synthetic symbols, 40 ms mock latency per provider request,
+one versus four workers, with numerical/result-order equality checked after removing
+acquisition timestamps. Daily scan: **3.418 s → 0.903 s (3.79×)**. Intraday scan
+(two reads per symbol): **7.009 s → 1.867 s (3.75×)**. These mocked-I/O measurements
+exclude real provider pacing and are not a production latency guarantee. With the
+90/minute budget, a 70-read daily batch can finish within one window; a 140-read
+intraday batch spans at least two windows (roughly a minute or more). Up to four
+reads can be in flight; there is no artificial delay between requests while quota
+is available. Network latency, failures, quota waits and computation add time. The earlier manual test also had extra 1.25-second request pacing, so it is
+not a controlled production baseline.
+
+Offline tests cover actual overlap, the four-job bound, ordered results despite
+out-of-order completion, slow-first-symbol progress, auth/quota cancellation,
+shared rolling request limits, lower server quota headers, cancellation after rate waits,
+preview expiry, retained successes and serial/parallel evidence equivalence.
+
+A bounded live acquisition-only check of the active 70-symbol universe on December
+2 completed in **5.847 seconds**, making 69 provider reads and verifying 68/70
+symbols through December 1. BF.B remained unavailable under the existing validator;
+KVUE returned a provider failure. This check held the existing worker lock, sent
+no notification and wrote no ledger entry. It is one observation, not a delivery
+SLA or a controlled serial-versus-parallel production comparison.

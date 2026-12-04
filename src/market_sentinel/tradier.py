@@ -13,6 +13,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from market_sentinel.acquisition import request_slot, check_request, mark_request_started, BUDGETS
 from market_sentinel.stochastic import DailyOHLC, RangeWarning, _range_warnings, _validated
 
 BASES = {"production": "https://api.tradier.com/v1/markets/history",
@@ -41,6 +42,8 @@ class History:
     excluded_sessions: tuple[date, ...]
     reordered: bool
     warnings: tuple[RangeWarning, ...] = ()
+    excluded_old_sessions: tuple[date, ...] = ()
+    invalid_old_sessions: tuple[date, ...] = ()
 
 
 def _environment(environment):
@@ -80,23 +83,26 @@ def _dates(start, end, completed_through):
         raise TradierError("Use an ordered history range of at most 366 days and a valid cutoff.")
 
 
-def _session(value):
+def _session(value, *, allow_weekend=False):
     if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
         raise TradierError("Invalid historical session date.")
     try:
         session = date.fromisoformat(value)
     except ValueError:
         raise TradierError("Invalid historical session date.") from None
-    if session.weekday() >= 5:
+    if session.weekday() >= 5 and not allow_weekend:
         raise TradierError("Unexpected weekend equity session; calendar coverage is unverified.")
     return session
 
 
-def normalize_history(payload, *, symbol, environment, start, end, completed_through) -> History:
+def normalize_history(payload, *, symbol, environment, start, end, completed_through,
+                      exclude_older=False) -> History:
     """Validate all rows oldest first, exclude dates after caller-certified cutoff.
 
     No exchange calendar is inferred: weekday holidays and missing sessions remain
-    unverified. Reject the entire response on invalid rows, including excluded rows.
+    unverified. By default reject invalid rows, including excluded future rows.
+    Scheduled recent-window callers may exclude dated rows strictly before start;
+    retain dates/counts of those rows and their invalid OHLC, never their raw values.
     Optional/null volume remains None; supplied volume must be finite/nonnegative.
     """
     _environment(environment)
@@ -112,15 +118,27 @@ def normalize_history(payload, *, symbol, environment, start, end, completed_thr
     parsed = []
     warnings = []
     seen = set()
+    excluded_old, invalid_old = [], []
+    previous = None
     for row in rows:
         if not isinstance(row, dict):
             raise TradierError("Malformed daily history observation.")
-        session = _session(row.get("date"))
+        session = _session(row.get("date"), allow_weekend=exclude_older)
+        if exclude_older and session < start:
+            excluded_old.append(session)
+            try:
+                _validated([DailyOHLC(session, *(row[key] for key in ("open", "high", "low", "close")))])
+            except (KeyError, ValueError, TypeError, OverflowError):
+                invalid_old.append(session)
+            continue
+        if session.weekday() >= 5:
+            raise TradierError("Unexpected weekend equity session; calendar coverage is unverified.")
         if session in seen:
             raise TradierError("Duplicate historical session; no indicator calculated.")
-        if parsed and session <= parsed[-1][0].session:
+        if previous is not None and session <= previous:
             raise TradierError("Historical sessions must be strictly increasing; no sorting performed.")
         seen.add(session)
+        previous = session
         if not start <= session <= end:
             raise TradierError("Historical session outside requested range.")
         try:
@@ -144,7 +162,7 @@ def normalize_history(payload, *, symbol, environment, start, end, completed_thr
     return History(symbol, environment, start, end, completed_through,
                    tuple(bar for bar, _ in completed), tuple(volume for _, volume in completed),
                    tuple(bar.session for bar, _ in parsed if bar.session > completed_through),
-                   False, tuple(warnings))
+                   False, tuple(warnings), tuple(excluded_old), tuple(invalid_old))
 
 
 class _NoRedirects(HTTPRedirectHandler):
@@ -153,7 +171,8 @@ class _NoRedirects(HTTPRedirectHandler):
 
 
 def fetch_history(token: str, *, symbol: str, environment: str,
-                  start: date, end: date, completed_through: date) -> History:
+                  start: date, end: date, completed_through: date,
+                  exclude_older=False) -> History:
     """One fixed-endpoint GET with bounded read/timeout; no retries or raw error output.
 
     Caller certifies cutoff is a completed session. API presence alone is insufficient.
@@ -166,23 +185,28 @@ def fetch_history(token: str, *, symbol: str, environment: str,
     payload = _get_json(token, environment, "history", dict(
         symbol=symbol, interval="daily", start=start.isoformat(), end=end.isoformat()))
     return normalize_history(payload, symbol=symbol, environment=environment,
-                             start=start, end=end, completed_through=completed_through)
+                             start=start, end=end, completed_through=completed_through,
+                             exclude_older=exclude_older)
 
 
 def _get_json(token, environment, endpoint, parameters):
     """Shared bounded GET, restricted to history/calendar market-data endpoints."""
     _environment(environment)
     _token(token)
-    if endpoint not in ("history", "calendar"):
+    if endpoint not in ("history", "calendar", "timesales"):
         raise TradierError("Unsupported market-data endpoint.")
     url = BASES[environment].rsplit("/", 1)[0] + "/" + endpoint
     request = Request(url + "?" + urlencode(parameters), method="GET", headers={
         "Authorization": "Bearer " + token, "Accept": "application/json",
         "User-Agent": "Market-Sentinel-History-Proof/0.1"})
     opener = build_opener(ProxyHandler({}), _NoRedirects())
+    request_slot(environment)
+    check_request()
+    mark_request_started()
     try:
         with opener.open(request, timeout=15) as response:
             status = response.status
+            BUDGETS[environment].observe(response.headers)
             raw = response.read(MAX_RESPONSE_BYTES + 1)
     except HTTPError as error:
         status = error.code
@@ -195,7 +219,7 @@ def _get_json(token, environment, endpoint, parameters):
         if status in (401, 403):
             raise TradierError("Tradier authentication/entitlement rejected; check environment and token.", stop_batch=True) from None
         if status == 429 or (status == 400 and b"Quota Violation" in raw):
-            raise TradierError("Tradier rate limit reached; no automatic retry.", stop_batch=True) from None
+            raise TradierError("Tradier rate limit reached; defer further history requests.", stop_batch=True) from None
         raise TradierError("Tradier HTTP failure; history not verified.") from None
     except (OSError, URLError, HTTPException):
         raise TradierError("Tradier network/TLS failure or timeout; history not verified.") from None
