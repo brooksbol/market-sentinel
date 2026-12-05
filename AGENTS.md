@@ -25,9 +25,10 @@ Read `README.md`, current code and relevant tests before changing behavior.
 ## Development storage on the Principal’s Mac
 
 On this Mac, use `~/dev/<workstream>/` for new bulk research outputs,
-simulations, retained review artifacts and scratch data. `~/dev` is a symlink
-to the 250 GB external APFS partition, not the Time Machine partition.
-Before creating outputs, resolve `~/dev` and check its mounted volume UUID with
+simulations, retained review artifacts and scratch data. The 250 GB external
+APFS partition mounts directly at `~/dev` by UUID through `/etc/fstab`; it is
+separate from the Time Machine partition. Before creating outputs, check its
+mounted volume UUID with
 `diskutil info -plist`; it must be `2DA80A8C-F67A-4C73-BFD9-31C986189F2C`.
 If the volume is absent, wrong or lacks sufficient space, stop the affected job;
 do not recreate `~/dev` or silently fall back to internal storage, Downloads,
